@@ -9,6 +9,12 @@ class PatientCreate(BaseModel):
     phone: str | None = None
 
 
+class PatientUpdate(BaseModel):
+    name: str
+    email: EmailStr
+    phone: str | None = None
+
+
 class PatientResponse(BaseModel):
     id: int
     name: str
@@ -21,6 +27,12 @@ class PatientResponse(BaseModel):
 class DoctorCreate(BaseModel):
     name: str
     specialization: str
+
+
+class DoctorUpdate(BaseModel):
+    name: str
+    specialization: str
+    available: bool = True
 
 
 class DoctorResponse(BaseModel):
