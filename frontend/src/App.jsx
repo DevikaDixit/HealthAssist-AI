@@ -1,5 +1,5 @@
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   LayoutDashboard,
   CalendarDays,
@@ -14,11 +14,61 @@ import {
   ArrowRight
 } from "lucide-react";
 
+import { getPatients } from "./services/patientService";
+import { getDoctors } from "./services/doctorService";
+import { getAppointments } from "./services/appointmentService";
+import { getStaffRequests } from "./services/staffRequestService";
+
 import "./App.css";
 
 function App() {
   const [activePage, setActivePage] = useState("Dashboard");
   const [menuOpen, setMenuOpen] = useState(false);
+
+  // API data states
+  const [patients, setPatients] = useState([]);
+  const [doctors, setDoctors] = useState([]);
+  const [appointments, setAppointments] = useState([]);
+  const [staffRequests, setStaffRequests] = useState([]);
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  // Fetch dashboard data
+  useEffect(() => {
+    const fetchDashboardData = async () => {
+      try {
+        const [
+          patientData,
+          doctorData,
+          appointmentData,
+          staffRequestData
+        ] = await Promise.all([
+          getPatients(),
+          getDoctors(),
+          getAppointments(),
+          getStaffRequests()
+        ]);
+
+        setPatients(patientData);
+        setDoctors(doctorData);
+        setAppointments(appointmentData);
+        setStaffRequests(staffRequestData);
+      } catch (err) {
+        console.error("Error fetching dashboard data:", err);
+        setError("Unable to load dashboard data");
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    fetchDashboardData();
+  }, []);
+
+  // Calculate pending staff requests
+  const pendingRequests = staffRequests.filter(
+    (request) => request.status?.toLowerCase() === "pending"
+  ).length;
 
   const menuItems = [
     { name: "Dashboard", icon: LayoutDashboard },
@@ -110,40 +160,44 @@ function App() {
 
           <div className="stats-grid">
 
+            {/* Appointments */}
             <div className="stat-card">
               <div className="stat-icon blue">
                 <CalendarDays />
               </div>
               <p>Total Appointments</p>
-              <h2>128</h2>
-              <span>Demo data</span>
+              <h2>{loading ? "..." : error ? "--" : appointments.length}</h2>
+              <span>{loading ? "Loading..." : error || "Live data from database"}</span>
             </div>
 
+            {/* Patients */}
             <div className="stat-card">
               <div className="stat-icon green">
                 <Users />
               </div>
               <p>Total Patients</p>
-              <h2>86</h2>
-              <span>Demo data</span>
+              <h2>{loading ? "..." : error ? "--" : patients.length}</h2>
+              <span>{loading ? "Loading..." : error || "Live data from database"}</span>
             </div>
 
+            {/* Doctors */}
+            <div className="stat-card">
+              <div className="stat-icon purple">
+                <Stethoscope />
+              </div>
+              <p>Total Doctors</p>
+              <h2>{loading ? "..." : error ? "--" : doctors.length}</h2>
+              <span>{loading ? "Loading..." : error || "Live data from database"}</span>
+            </div>
+
+            {/* Pending Staff Requests */}
             <div className="stat-card">
               <div className="stat-icon orange">
                 <Clock />
               </div>
               <p>Pending Requests</p>
-              <h2>12</h2>
-              <span>Demo data</span>
-            </div>
-
-            <div className="stat-card">
-              <div className="stat-icon purple">
-                <MessageCircle />
-              </div>
-              <p>AI Conversations</p>
-              <h2>245</h2>
-              <span>Demo data</span>
+              <h2>{loading ? "..." : error ? "--" : pendingRequests}</h2>
+              <span>{loading ? "Loading..." : error || "Live data from database"}</span>
             </div>
 
           </div>
