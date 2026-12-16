@@ -13,7 +13,9 @@ import {
   UserRound,
   ArrowRight,
   Plus,
-  Trash2
+  Trash2,
+  Send,
+  Bot
 } from "lucide-react";
 
 import { getPatients } from "./services/patientService";
@@ -21,6 +23,7 @@ import { getDoctors } from "./services/doctorService";
 import {
   getAppointments,
   createAppointment,
+  updateAppointment,
   deleteAppointment
 } from "./services/appointmentService";
 import { getStaffRequests } from "./services/staffRequestService";
@@ -44,6 +47,9 @@ function App() {
   const [showBookingForm, setShowBookingForm] = useState(false);
   const [bookingLoading, setBookingLoading] = useState(false);
   const [cancellingId, setCancellingId] = useState(null);
+  const [reschedulingId, setReschedulingId] = useState(null);
+  const [rescheduleDate, setRescheduleDate] = useState("");
+  const [rescheduleLoading, setRescheduleLoading] = useState(false);
   const [appointmentMessage, setAppointmentMessage] = useState("");
   const [appointmentError, setAppointmentError] = useState("");
 
@@ -52,6 +58,16 @@ function App() {
     doctor_id: "",
     appointment_date: ""
   });
+
+  // AI Assistant chat states
+  const [chatMessages, setChatMessages] = useState([
+    {
+      sender: "ai",
+      text: "Hello! Welcome to HealthAssist AI. How can I help you today?"
+    }
+  ]);
+
+  const [chatInput, setChatInput] = useState("");
 
   // Fetch dashboard data
   useEffect(() => {
@@ -207,6 +223,82 @@ function App() {
     }
   };
 
+  // Convert an appointment date into the value required by datetime-local.
+  const toDateTimeLocal = (date) => {
+    if (!date) return "";
+
+    const parsedDate = new Date(date);
+
+    if (Number.isNaN(parsedDate.getTime())) {
+      return "";
+    }
+
+    const localDate = new Date(
+      parsedDate.getTime() - parsedDate.getTimezoneOffset() * 60000
+    );
+
+    return localDate.toISOString().slice(0, 16);
+  };
+
+  // Open the rescheduling form for a selected appointment.
+  const startRescheduling = (appointment) => {
+    setAppointmentMessage("");
+    setAppointmentError("");
+    setReschedulingId(appointment.id);
+    setRescheduleDate(toDateTimeLocal(appointment.appointment_date));
+  };
+
+  // Save the new appointment date and time.
+  const handleRescheduleAppointment = async (event, appointment) => {
+    event.preventDefault();
+
+    setAppointmentMessage("");
+    setAppointmentError("");
+
+    if (!rescheduleDate) {
+      setAppointmentError("Please select a new appointment date and time.");
+      return;
+    }
+
+    const newDate = new Date(rescheduleDate);
+
+    if (Number.isNaN(newDate.getTime())) {
+      setAppointmentError("Please enter a valid appointment date and time.");
+      return;
+    }
+
+    if (newDate <= new Date()) {
+      setAppointmentError("Please select a future date and time.");
+      return;
+    }
+
+    try {
+      setRescheduleLoading(true);
+
+      await updateAppointment(appointment.id, {
+        patient_id: appointment.patient_id,
+        doctor_id: appointment.doctor_id,
+        appointment_date: newDate.toISOString(),
+        status: appointment.status || "pending"
+      });
+
+      await refreshAppointments();
+
+      setAppointmentMessage("Appointment rescheduled successfully!");
+      setReschedulingId(null);
+      setRescheduleDate("");
+    } catch (err) {
+      console.error("Error rescheduling appointment:", err);
+
+      setAppointmentError(
+        err.response?.data?.detail ||
+        "Unable to reschedule appointment. Please try again."
+      );
+    } finally {
+      setRescheduleLoading(false);
+    }
+  };
+
   // Format appointment date
   const formatAppointmentDate = (date) => {
     if (!date) return "Not available";
@@ -225,6 +317,156 @@ function App() {
       minute: "2-digit",
       hour12: true
     });
+  };
+
+  // Generate demonstration AI Assistant responses
+  const generateAssistantReply = (message) => {
+    const query = message.toLowerCase();
+
+    // Emergency detection must take priority
+    const emergencyKeywords = [
+      "chest pain",
+      "difficulty breathing",
+      "cannot breathe",
+      "can't breathe",
+      "severe bleeding",
+      "unconscious",
+      "stroke",
+      "seizure",
+      "emergency"
+    ];
+
+    if (
+      emergencyKeywords.some((word) => query.includes(word))
+    ) {
+      return "This may be a medical emergency. Please seek immediate medical assistance. If you are in India, call 112 or contact your nearest emergency department. Do not wait for a chatbot response. I cannot assess or diagnose your condition.";
+    }
+
+    // Appointment assistance
+    if (
+      query.includes("book") ||
+      query.includes("appointment")
+    ) {
+      return "I can help you with appointment information. You can book an appointment using our Appointment Management page. Please visit the Appointments section to select a patient, doctor and appointment date.";
+    }
+
+    // Doctor information
+    if (
+      query.includes("doctor") ||
+      query.includes("specialist") ||
+      query.includes("cardiologist") ||
+      query.includes("cardiology")
+    ) {
+      let matchingDoctors = doctors.filter(
+        (doctor) => doctor.available
+      );
+
+      if (
+        query.includes("cardiologist") ||
+        query.includes("cardiology")
+      ) {
+        matchingDoctors = matchingDoctors.filter(
+          (doctor) =>
+            doctor.specialization?.toLowerCase().includes("cardiology")
+        );
+      }
+
+      if (matchingDoctors.length === 0) {
+        return "There are currently no matching doctors marked as available in our records. Please contact hospital reception for assistance.";
+      }
+
+      const doctorList = matchingDoctors
+        .map(
+          (doctor) =>
+            `${doctor.name} - ${doctor.specialization}`
+        )
+        .join("\n");
+
+      return `Here are the doctors currently marked as available in our records:\n\n${doctorList}\n\nYou can visit the Doctors page to see more information.`;
+    }
+
+    // Appointment cancellation and rescheduling
+    if (
+      query.includes("cancel") ||
+      query.includes("reschedule")
+    ) {
+      return "You can manage your existing appointments through the Appointment Management page. You can view and cancel appointments there. Rescheduling through the chatbot will be added in a later development stage.";
+    }
+
+    // Patient information
+    if (
+      query.includes("patient") ||
+      query.includes("medical record") ||
+      query.includes("patient details")
+    ) {
+      return "Patient information is available only through an authenticated and authorized workflow. Please contact patient administration if you need help accessing or correcting your records.";
+    }
+
+    // Billing assistance
+    if (
+      query.includes("billing") ||
+      query.includes("payment") ||
+      query.includes("bill")
+    ) {
+      return "For billing and payment-related questions, your request should be handled by the hospital billing department.";
+    }
+
+    // Medical safety
+    if (
+      query.includes("report") ||
+      query.includes("diagnosis") ||
+      query.includes("medicine") ||
+      query.includes("prescription")
+    ) {
+      return "I cannot interpret medical reports, diagnose conditions or recommend prescription medicines. Please contact a qualified healthcare professional for assistance.";
+    }
+
+    // Hospital information
+    if (
+      query.includes("hospital hours") ||
+      query.includes("working hours") ||
+      query.includes("opening hours")
+    ) {
+      return "Hospital working hours have not yet been configured in our verified hospital information database. Please contact hospital reception for accurate information.";
+    }
+
+    // Greeting
+    if (
+      query.includes("hello") ||
+      query.includes("hi") ||
+      query.includes("hey")
+    ) {
+      return "Hello! I'm your HealthAssist AI assistant. I can help with appointment information, available doctors and general healthcare service queries. How can I assist you?";
+    }
+
+    return "I'm here to help with appointments, doctor information and general hospital services. Could you please provide a little more detail? For medical concerns, please contact a qualified healthcare professional.";
+  };
+
+  // Send chat message
+  const handleSendMessage = (event) => {
+    event.preventDefault();
+
+    const message = chatInput.trim();
+
+    if (!message) return;
+
+    const patientMessage = {
+      sender: "user",
+      text: message
+    };
+
+    const assistantMessage = {
+      sender: "ai",
+      text: generateAssistantReply(message)
+    };
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      patientMessage,
+      assistantMessage
+    ]);
+
+    setChatInput("");
   };
 
   // Patients page
@@ -542,6 +784,58 @@ function App() {
                               ? "Cancelling..."
                               : "Cancel"}
                           </button>
+
+                          <button
+                            type="button"
+                            className="reschedule-button"
+                            onClick={() => {
+                              if (reschedulingId === appointment.id) {
+                                setReschedulingId(null);
+                                setRescheduleDate("");
+                              } else {
+                                startRescheduling(appointment);
+                              }
+                            }}
+                            disabled={
+                              rescheduleLoading ||
+                              cancellingId === appointment.id
+                            }
+                          >
+                            {reschedulingId === appointment.id
+                              ? "Close"
+                              : "Reschedule"}
+                          </button>
+
+                          {reschedulingId === appointment.id && (
+                            <form
+                              className="reschedule-form"
+                              onSubmit={(event) =>
+                                handleRescheduleAppointment(event, appointment)
+                              }
+                            >
+                              <label htmlFor={`reschedule-date-${appointment.id}`}>
+                                New date and time
+                              </label>
+                              <input
+                                type="datetime-local"
+                                id={`reschedule-date-${appointment.id}`}
+                                value={rescheduleDate}
+                                onChange={(event) =>
+                                  setRescheduleDate(event.target.value)
+                                }
+                                required
+                              />
+                              <button
+                                type="submit"
+                                className="save-reschedule-button"
+                                disabled={rescheduleLoading}
+                              >
+                                {rescheduleLoading
+                                  ? "Saving..."
+                                  : "Save Changes"}
+                              </button>
+                            </form>
+                          )}
                         </td>
                       </tr>
                     );
@@ -550,6 +844,127 @@ function App() {
               </table>
             </div>
           )}
+      </div>
+    </div>
+  );
+
+  // AI Assistant page
+  const renderAIAssistant = () => (
+    <div className="management-section">
+      <div className="page-heading">
+        <div>
+          <h2>Healthcare AI Assistant</h2>
+          <p>Get assistance with appointments, doctors and hospital services.</p>
+        </div>
+
+        <div className="chat-online-status">
+          <span className="online-dot"></span>
+          Online
+        </div>
+      </div>
+
+      <div className="chat-container">
+        <div className="chat-header">
+          <div className="chat-avatar">
+            <HeartPulse size={25} />
+          </div>
+
+          <div>
+            <h3>HealthAssist AI</h3>
+            <p>Your healthcare assistance assistant</p>
+          </div>
+        </div>
+
+        <div className="chat-messages">
+          {chatMessages.map((message, index) => (
+            <div
+              key={index}
+              className={`chat-message ${
+                message.sender === "user"
+                  ? "user-message"
+                  : "ai-message"
+              }`}
+            >
+              {message.sender === "ai" && (
+                <div className="message-avatar">
+                  <Bot size={19} />
+                </div>
+              )}
+
+              <div className="message-bubble">
+                {message.text.split("\n").map((line, lineIndex) => (
+                  <div key={lineIndex}>
+                    {line || "\u00A0"}
+                  </div>
+                ))}
+              </div>
+
+              {message.sender === "user" && (
+                <div className="message-avatar user-avatar">
+                  <UserRound size={19} />
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="chat-suggestions">
+          <p>Try asking:</p>
+
+          <div className="suggestion-buttons">
+            <button
+              type="button"
+              onClick={() =>
+                setChatInput("I want to book an appointment")
+              }
+            >
+              Book appointment
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setChatInput("Show available doctors")
+              }
+            >
+              Find doctors
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setChatInput("How can I manage my appointments?")
+              }
+            >
+              Manage appointments
+            </button>
+          </div>
+        </div>
+
+        <form
+          className="chat-input-area"
+          onSubmit={handleSendMessage}
+        >
+          <input
+            type="text"
+            placeholder="Type your message here..."
+            value={chatInput}
+            onChange={(event) => setChatInput(event.target.value)}
+          />
+
+          <button
+            type="submit"
+            disabled={!chatInput.trim()}
+            aria-label="Send message"
+          >
+            <Send size={19} />
+          </button>
+        </form>
+
+        <p className="chat-disclaimer">
+          HealthAssist AI provides general healthcare service assistance.
+          It does not replace professional medical advice or emergency care.
+        </p>
       </div>
     </div>
   );
@@ -674,15 +1089,6 @@ function App() {
     </>
   );
 
-  // Placeholder for pages we will build next
-  const renderComingSoon = () => (
-    <div className="coming-soon-panel">
-      <HeartPulse size={45} />
-      <h2>{activePage}</h2>
-      <p>This section is coming soon. We will build it in the next steps.</p>
-    </div>
-  );
-
   return (
     <div className="app-container">
 
@@ -753,8 +1159,7 @@ function App() {
           {activePage === "Patients" && renderPatientsPage()}
           {activePage === "Doctors" && renderDoctorsPage()}
           {activePage === "Appointments" && renderAppointmentsPage()}
-
-          {activePage === "AI Assistant" && renderComingSoon()}
+          {activePage === "AI Assistant" && renderAIAssistant()}
 
           <footer>
             HealthAssist AI © 2026 | Healthcare Service Assistance Platform

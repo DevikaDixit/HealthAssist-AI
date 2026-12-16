@@ -1,23 +1,32 @@
 
+from datetime import datetime
+
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from schemas import PatientCreate, PatientUpdate, PatientResponse
-from schemas import DoctorCreate, DoctorUpdate, DoctorResponse
-from schemas import AppointmentCreate, AppointmentUpdate, AppointmentResponse
-from schemas import StaffRequestCreate, StaffRequestUpdate, StaffRequestResponse
+from sqlalchemy import text
+
+from schemas import (
+    PatientCreate, PatientUpdate, PatientResponse,
+    DoctorCreate, DoctorUpdate, DoctorResponse,
+    AppointmentCreate, AppointmentUpdate, AppointmentResponse,
+    StaffRequestCreate, StaffRequestUpdate, StaffRequestResponse
+)
 
 import models
 from database import engine, get_db
 
+
 # Create database tables
 models.Base.metadata.create_all(bind=engine)
+
 
 app = FastAPI(
     title="HealthAssist AI",
     description="Healthcare Appointment and Patient Assistance Platform",
     version="1.0.0"
 )
+
 
 # React frontend connection
 app.add_middleware(
@@ -28,6 +37,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# =================================
+# HOME AND HEALTH APIs
+# =================================
 
 @app.get("/")
 def home():
@@ -45,18 +58,18 @@ def health():
 @app.get("/db-check")
 def database_check(db: Session = Depends(get_db)):
     try:
-        db.execute(__import__("sqlalchemy").text("SELECT 1"))
+        db.execute(text("SELECT 1"))
         return {"database": "Connected successfully"}
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=500,
             detail="Database connection failed"
         )
 
 
-# ==============================
+# =================================
 # PATIENT CRUD APIs
-# ==============================
+# =================================
 
 # 1. Create Patient
 @app.post("/patients/", response_model=PatientResponse)
@@ -171,6 +184,7 @@ def delete_patient(
 
     return {"message": "Patient deleted successfully"}
 
+
 # =================================
 # DOCTOR CRUD APIs
 # =================================
@@ -217,6 +231,62 @@ def get_doctor(
         )
 
     return doctor
+
+
+# =================================
+# DOCTOR AVAILABILITY CHECK API
+# =================================
+
+@app.get("/doctors/{doctor_id}/availability")
+def check_doctor_availability(
+    doctor_id: int,
+    appointment_date: datetime,
+    db: Session = Depends(get_db)
+):
+    # Check whether doctor exists
+    doctor = db.query(models.Doctor).filter(
+        models.Doctor.id == doctor_id
+    ).first()
+
+    if not doctor:
+        raise HTTPException(
+            status_code=404,
+            detail="Doctor not found"
+        )
+
+    # Check doctor's general availability
+    if not doctor.available:
+        return {
+            "doctor_id": doctor.id,
+            "doctor_name": doctor.name,
+            "appointment_date": appointment_date,
+            "available": False,
+            "message": "Doctor is currently unavailable"
+        }
+
+    # Check existing appointments at the requested time
+    existing_appointment = db.query(models.Appointment).filter(
+        models.Appointment.doctor_id == doctor_id,
+        models.Appointment.appointment_date == appointment_date,
+        models.Appointment.status.in_(["pending", "confirmed"])
+    ).first()
+
+    if existing_appointment:
+        return {
+            "doctor_id": doctor.id,
+            "doctor_name": doctor.name,
+            "appointment_date": appointment_date,
+            "available": False,
+            "message": "This time slot is already booked"
+        }
+
+    return {
+        "doctor_id": doctor.id,
+        "doctor_name": doctor.name,
+        "appointment_date": appointment_date,
+        "available": True,
+        "message": "Doctor is available for this time slot"
+    }
 
 
 # 4. Update Doctor
@@ -268,7 +338,6 @@ def delete_doctor(
     return {"message": "Doctor deleted successfully"}
 
 
-
 # =================================
 # APPOINTMENT CRUD APIs
 # =================================
@@ -301,11 +370,24 @@ def create_appointment(
             detail="Doctor not found"
         )
 
-    # Check doctor availability
+    # Check doctor's general availability
     if not doctor.available:
         raise HTTPException(
             status_code=400,
             detail="Doctor is currently unavailable"
+        )
+
+    # Check whether requested time is already booked
+    existing_appointment = db.query(models.Appointment).filter(
+        models.Appointment.doctor_id == appointment.doctor_id,
+        models.Appointment.appointment_date == appointment.appointment_date,
+        models.Appointment.status.in_(["pending", "confirmed"])
+    ).first()
+
+    if existing_appointment:
+        raise HTTPException(
+            status_code=400,
+            detail="This doctor already has an appointment at this time"
         )
 
     new_appointment = models.Appointment(
@@ -392,10 +474,25 @@ def update_appointment(
             detail="Doctor not found"
         )
 
+    # Check doctor's general availability
     if not doctor.available:
         raise HTTPException(
             status_code=400,
             detail="Doctor is currently unavailable"
+        )
+
+    # Check whether another appointment occupies this time
+    existing_appointment = db.query(models.Appointment).filter(
+        models.Appointment.doctor_id == appointment_data.doctor_id,
+        models.Appointment.appointment_date == appointment_data.appointment_date,
+        models.Appointment.status.in_(["pending", "confirmed"]),
+        models.Appointment.id != appointment_id
+    ).first()
+
+    if existing_appointment:
+        raise HTTPException(
+            status_code=400,
+            detail="This doctor already has an appointment at this time"
         )
 
     appointment.patient_id = appointment_data.patient_id
@@ -431,12 +528,11 @@ def delete_appointment(
     return {"message": "Appointment deleted successfully"}
 
 
-
-# ==============================
+# =================================
 # STAFF REQUEST CRUD APIs
-# ==============================
+# =================================
 
-# CREATE STAFF REQUEST
+# 1. Create Staff Request
 @app.post("/staff-requests/", response_model=StaffRequestResponse)
 def create_staff_request(
     request: StaffRequestCreate,
@@ -448,7 +544,10 @@ def create_staff_request(
         ).first()
 
         if not patient:
-            raise HTTPException(status_code=404, detail="Patient not found")
+            raise HTTPException(
+                status_code=404,
+                detail="Patient not found"
+            )
 
     new_request = models.StaffRequest(
         patient_id=request.patient_id,
@@ -463,27 +562,42 @@ def create_staff_request(
     return new_request
 
 
-# GET ALL STAFF REQUESTS
-@app.get("/staff-requests/", response_model=list[StaffRequestResponse])
+# 2. Get All Staff Requests
+@app.get(
+    "/staff-requests/",
+    response_model=list[StaffRequestResponse]
+)
 def get_staff_requests(db: Session = Depends(get_db)):
     return db.query(models.StaffRequest).all()
 
 
-# GET STAFF REQUEST BY ID
-@app.get("/staff-requests/{request_id}", response_model=StaffRequestResponse)
-def get_staff_request(request_id: int, db: Session = Depends(get_db)):
+# 3. Get Staff Request By ID
+@app.get(
+    "/staff-requests/{request_id}",
+    response_model=StaffRequestResponse
+)
+def get_staff_request(
+    request_id: int,
+    db: Session = Depends(get_db)
+):
     request = db.query(models.StaffRequest).filter(
         models.StaffRequest.id == request_id
     ).first()
 
     if not request:
-        raise HTTPException(status_code=404, detail="Staff request not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Staff request not found"
+        )
 
     return request
 
 
-# UPDATE STAFF REQUEST
-@app.put("/staff-requests/{request_id}", response_model=StaffRequestResponse)
+# 4. Update Staff Request
+@app.put(
+    "/staff-requests/{request_id}",
+    response_model=StaffRequestResponse
+)
 def update_staff_request(
     request_id: int,
     request_data: StaffRequestUpdate,
@@ -494,7 +608,10 @@ def update_staff_request(
     ).first()
 
     if not request:
-        raise HTTPException(status_code=404, detail="Staff request not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Staff request not found"
+        )
 
     if request_data.patient_id is not None:
         patient = db.query(models.Patient).filter(
@@ -502,7 +619,10 @@ def update_staff_request(
         ).first()
 
         if not patient:
-            raise HTTPException(status_code=404, detail="Patient not found")
+            raise HTTPException(
+                status_code=404,
+                detail="Patient not found"
+            )
 
     request.patient_id = request_data.patient_id
     request.query = request_data.query
@@ -514,15 +634,21 @@ def update_staff_request(
     return request
 
 
-# DELETE STAFF REQUEST
+# 5. Delete Staff Request
 @app.delete("/staff-requests/{request_id}")
-def delete_staff_request(request_id: int, db: Session = Depends(get_db)):
+def delete_staff_request(
+    request_id: int,
+    db: Session = Depends(get_db)
+):
     request = db.query(models.StaffRequest).filter(
         models.StaffRequest.id == request_id
     ).first()
 
     if not request:
-        raise HTTPException(status_code=404, detail="Staff request not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Staff request not found"
+        )
 
     db.delete(request)
     db.commit()
