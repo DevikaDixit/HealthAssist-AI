@@ -33,7 +33,14 @@ import {
   updateAppointment,
   deleteAppointment
 } from "./services/appointmentService";
-import { getStaffRequests } from "./services/staffRequestService";
+import {
+  getStaffRequests,
+  createStaffRequest,
+  resolveStaffRequest
+} from "./services/staffRequestService";
+import {
+  getHealthcareServices
+} from "./services/healthcareService";
 
 import "./App.css";
 
@@ -82,9 +89,56 @@ const filteredDoctors = doctors.filter((doctor) => {
 
   return matchesSearch && matchesSpecialization;
 });
+
+
   const [appointments, setAppointments] = useState([]);
   const [staffRequests, setStaffRequests] = useState([]);
+  // Staff Escalation states
+  const [staffRequestQuery, setStaffRequestQuery] = useState("");
+  const [staffRequestPatient, setStaffRequestPatient] = useState("");
+  const [staffRequestFilter, setStaffRequestFilter] = useState("pending");
+  const [staffRequestLoading, setStaffRequestLoading] = useState(false);
+  const [staffRequestError, setStaffRequestError] = useState("");
+  const [staffRequestMessage, setStaffRequestMessage] = useState("");
+  const [resolvingRequestId, setResolvingRequestId] = useState(null);
+  const [resolutionNotes, setResolutionNotes] = useState({});
+  const [healthcareServices, setHealthcareServices] = useState([]);
+  // Healthcare Services filters
+  const [serviceSearch, setServiceSearch] = useState("");
+  const [departmentFilter, setDepartmentFilter] = useState("All");
+  const [serviceAvailabilityFilter, setServiceAvailabilityFilter] = useState("All");
+  // Healthcare Services departments
+const serviceDepartments = [
+  ...new Set(
+    healthcareServices
+      .map((service) => service.department)
+      .filter(Boolean)
+  )
+];
 
+// Filter Healthcare Services
+const filteredHealthcareServices = healthcareServices.filter(
+  (service) => {
+    const matchesSearch =
+      service.name?.toLowerCase().includes(serviceSearch.toLowerCase()) ||
+      service.description?.toLowerCase().includes(serviceSearch.toLowerCase());
+
+    const matchesDepartment =
+      departmentFilter === "All" ||
+      service.department === departmentFilter;
+
+    const matchesAvailability =
+      serviceAvailabilityFilter === "All" ||
+      (serviceAvailabilityFilter === "Available" && service.available) ||
+      (serviceAvailabilityFilter === "Unavailable" && !service.available);
+
+    return (
+      matchesSearch &&
+      matchesDepartment &&
+      matchesAvailability
+    );
+  }
+);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -120,24 +174,29 @@ const filteredDoctors = doctors.filter((doctor) => {
 
   // Fetch dashboard data
   useEffect(() => {
+    
     const fetchDashboardData = async () => {
       try {
         const [
           patientData,
           doctorData,
           appointmentData,
-          staffRequestData
+          staffRequestData,
+          healthcareServiceData
         ] = await Promise.all([
           getPatients(),
           getDoctors(),
           getAppointments(),
-          getStaffRequests()
+          getStaffRequests(),
+          getHealthcareServices()
         ]);
 
         setPatients(patientData);
         setDoctors(doctorData);
         setAppointments(appointmentData);
         setStaffRequests(staffRequestData);
+        setHealthcareServices(healthcareServiceData);
+
       } catch (err) {
         console.error("Error fetching dashboard data:", err);
         setError("Unable to load dashboard data. Please check your backend.");
@@ -145,6 +204,7 @@ const filteredDoctors = doctors.filter((doctor) => {
         setLoading(false);
       }
     };
+
 
     fetchDashboardData();
   }, []);
@@ -207,12 +267,14 @@ const filteredAppointments = appointments
   ).length;
 
   const menuItems = [
-    { name: "Dashboard", icon: LayoutDashboard },
-    { name: "Appointments", icon: CalendarDays },
-    { name: "Doctors", icon: Stethoscope },
-    { name: "Patients", icon: Users },
-    { name: "AI Assistant", icon: MessageCircle }
-  ];
+  { name: "Dashboard", icon: LayoutDashboard },
+  { name: "Appointments", icon: CalendarDays },
+  { name: "Doctors", icon: Stethoscope },
+  { name: "Healthcare Services", icon: HeartPulse },
+  { name: "Patients", icon: Users },
+  { name: "Staff Escalation", icon: MessageCircle },
+  { name: "AI Assistant", icon: MessageCircle }
+];
 
   // Navigate between pages
   const navigateTo = (page) => {
@@ -232,6 +294,118 @@ const filteredAppointments = appointments
     const data = await getAppointments();
     setAppointments(data);
   };
+
+  // Refresh staff requests from the backend
+const refreshStaffRequests = async () => {
+  const data = await getStaffRequests();
+  setStaffRequests(data);
+};
+
+// Submit a new patient query for staff assistance
+const handleSubmitStaffRequest = async (event) => {
+  event.preventDefault();
+
+  setStaffRequestError("");
+  setStaffRequestMessage("");
+
+  const query = staffRequestQuery.trim();
+
+  if (!query) {
+    setStaffRequestError("Please enter your query.");
+    return;
+  }
+
+  try {
+    setStaffRequestLoading(true);
+
+    const requestData = {
+      query
+    };
+
+    // Patient selection is optional
+    if (staffRequestPatient) {
+      requestData.patient_id = Number(staffRequestPatient);
+    }
+
+    await createStaffRequest(requestData);
+    await refreshStaffRequests();
+
+    setStaffRequestQuery("");
+    setStaffRequestPatient("");
+    setStaffRequestMessage(
+      "Your request has been submitted successfully."
+    );
+    setStaffRequestFilter("pending");
+  } catch (err) {
+    console.error("Error submitting staff request:", err);
+
+    setStaffRequestError(
+      err.response?.data?.detail ||
+      "Unable to submit your request. Please try again."
+    );
+  } finally {
+    setStaffRequestLoading(false);
+  }
+};
+
+// Resolve a pending request
+const handleResolveStaffRequest = async (requestId) => {
+  const note = (resolutionNotes[requestId] || "").trim();
+
+  if (!note) {
+    setStaffRequestError(
+      "Please enter a resolution note before resolving this request."
+    );
+    setStaffRequestMessage("");
+    return;
+  }
+
+  setStaffRequestError("");
+  setStaffRequestMessage("");
+
+  try {
+    setResolvingRequestId(requestId);
+
+    await resolveStaffRequest(requestId, note);
+    await refreshStaffRequests();
+
+    setResolutionNotes((previousNotes) => ({
+      ...previousNotes,
+      [requestId]: ""
+    }));
+
+    setStaffRequestMessage("Request marked as resolved successfully.");
+  } catch (err) {
+    console.error("Error resolving staff request:", err);
+
+    setStaffRequestError(
+      err.response?.data?.detail ||
+      "Unable to resolve this request. Please try again."
+    );
+  } finally {
+    setResolvingRequestId(null);
+  }
+};
+
+// Format staff request creation date
+const formatStaffRequestDate = (date) => {
+  if (!date) return "Not available";
+
+  const parsedDate = new Date(date);
+
+  if (Number.isNaN(parsedDate.getTime())) {
+    return "Invalid date";
+  }
+
+  return parsedDate.toLocaleString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true
+  });
+};
 
   // Handle booking form input
   const handleFormChange = (event) => {
@@ -1614,6 +1788,463 @@ const renderDoctorsPage = () => (
     </div>
   );
 
+// Healthcare Services page
+const renderHealthcareServicesPage = () => (
+  <div className="management-section">
+
+    <div className="page-heading">
+      <div>
+        <h2>Healthcare Services</h2>
+        <p>
+          Explore healthcare services and their availability.
+        </p>
+      </div>
+
+      <div className="record-count">
+        <HeartPulse size={18} />
+        {loading
+          ? "Loading..."
+          : `${filteredHealthcareServices.length} Services`}
+      </div>
+    </div>
+
+    {/* Search and Filters */}
+    <div className="healthcare-filter-panel">
+
+      <div className="healthcare-search-box">
+        <input
+          type="text"
+          placeholder="Search healthcare services..."
+          value={serviceSearch}
+          onChange={(event) =>
+            setServiceSearch(event.target.value)
+          }
+        />
+      </div>
+
+      <div className="healthcare-filter">
+        <select
+          value={departmentFilter}
+          onChange={(event) =>
+            setDepartmentFilter(event.target.value)
+          }
+        >
+          <option value="All">All Departments</option>
+
+          {serviceDepartments.map((department) => (
+            <option key={department} value={department}>
+              {department}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="healthcare-filter">
+        <select
+          value={serviceAvailabilityFilter}
+          onChange={(event) =>
+            setServiceAvailabilityFilter(event.target.value)
+          }
+        >
+          <option value="All">All Availability</option>
+          <option value="Available">Available</option>
+          <option value="Unavailable">Unavailable</option>
+        </select>
+      </div>
+
+    </div>
+
+    {/* Healthcare Service Cards */}
+    {loading ? (
+      <div className="table-panel">
+        {renderTableMessage("Loading healthcare services...")}
+      </div>
+    ) : error ? (
+      <div className="table-panel">
+        {renderTableMessage(error)}
+      </div>
+    ) : filteredHealthcareServices.length === 0 ? (
+      <div className="table-panel">
+        {renderTableMessage(
+          healthcareServices.length === 0
+            ? "No healthcare services have been added yet."
+            : "No services match your search or filters."
+        )}
+      </div>
+    ) : (
+
+      <div className="healthcare-services-grid">
+
+        {filteredHealthcareServices.map((service) => (
+
+          <div className="healthcare-service-card" key={service.id}>
+
+            <div className="healthcare-service-icon">
+              <HeartPulse size={28} />
+            </div>
+
+            <div className="healthcare-service-content">
+
+              <div className="healthcare-service-heading">
+                <h3>{service.name}</h3>
+
+                <span
+                  className={`status-badge ${
+                    service.available
+                      ? "available"
+                      : "unavailable"
+                  }`}
+                >
+                  {service.available
+                    ? "Available"
+                    : "Unavailable"}
+                </span>
+              </div>
+
+              <p className="healthcare-department">
+                {service.department}
+              </p>
+
+              <p className="healthcare-description">
+                {service.description}
+              </p>
+
+              <div className="healthcare-service-footer">
+                <span>Service ID: #{service.id}</span>
+                <span>
+                  {service.available
+                    ? "Currently offered"
+                    : "Currently unavailable"}
+                </span>
+              </div>
+
+            </div>
+
+          </div>
+
+        ))}
+
+      </div>
+    )}
+
+  </div>
+);
+
+
+// Staff Escalation page
+const renderStaffEscalationPage = () => {
+  const pendingStaffRequests = staffRequests.filter(
+    (request) => request.status?.toLowerCase() === "pending"
+  );
+
+  const resolvedStaffRequests = staffRequests.filter(
+    (request) => request.status?.toLowerCase() === "resolved"
+  );
+
+  const displayedStaffRequests =
+    staffRequestFilter === "pending"
+      ? pendingStaffRequests
+      : resolvedStaffRequests;
+
+  return (
+    <div className="management-section">
+      <div className="page-heading">
+        <div>
+          <h2>Staff Escalation</h2>
+          <p>
+            Submit patient queries and manage requests that need
+            assistance from hospital staff.
+          </p>
+        </div>
+
+        <div className="record-count">
+          <MessageCircle size={18} />
+          {staffRequests.length} Total Requests
+        </div>
+      </div>
+
+      {/* Request summary */}
+      <div className="stats-grid">
+        <div className="stat-card">
+          <div className="stat-icon blue">
+            <MessageCircle />
+          </div>
+          <p>Total Requests</p>
+          <h2>{staffRequests.length}</h2>
+          <span>All submitted requests</span>
+        </div>
+
+        <div className="stat-card">
+          <div className="stat-icon orange">
+            <Clock />
+          </div>
+          <p>Pending Requests</p>
+          <h2>{pendingStaffRequests.length}</h2>
+          <span>Awaiting staff action</span>
+        </div>
+
+        <div className="stat-card">
+          <div className="stat-icon green">
+            <Users />
+          </div>
+          <p>Resolved Requests</p>
+          <h2>{resolvedStaffRequests.length}</h2>
+          <span>Completed requests</span>
+        </div>
+      </div>
+
+      {/* Submit a new request */}
+      <div className="booking-panel">
+        <h3>Submit a Query</h3>
+        <p>
+          Enter the patient's query. The system will automatically
+          assign it to the appropriate department.
+        </p>
+
+        <form onSubmit={handleSubmitStaffRequest}>
+          <div className="form-group">
+            <label htmlFor="staff-request-patient">
+              Select Patient (Optional)
+            </label>
+
+            <select
+              id="staff-request-patient"
+              value={staffRequestPatient}
+              onChange={(event) =>
+                setStaffRequestPatient(event.target.value)
+              }
+            >
+              <option value="">General query / No patient selected</option>
+
+              {patients.map((patient) => (
+                <option key={patient.id} value={patient.id}>
+                  {patient.name} (ID: {patient.id})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="staff-request-query">
+              Describe Your Query
+            </label>
+
+            <textarea
+              id="staff-request-query"
+              rows="4"
+              placeholder="Example: I need help rescheduling my appointment..."
+              value={staffRequestQuery}
+              onChange={(event) =>
+                setStaffRequestQuery(event.target.value)
+              }
+              required
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="book-button"
+            disabled={staffRequestLoading}
+          >
+            <Send size={16} />
+            {staffRequestLoading ? "Submitting..." : "Submit Request"}
+          </button>
+        </form>
+      </div>
+
+      {/* Feedback messages */}
+      {staffRequestMessage && (
+        <div className="appointment-alert success-alert">
+          {staffRequestMessage}
+        </div>
+      )}
+
+      {staffRequestError && (
+        <div className="appointment-alert error-alert">
+          {staffRequestError}
+        </div>
+      )}
+
+      {/* Pending and resolved tabs */}
+      <div className="appointment-filter-tabs">
+        <button
+          type="button"
+          className={`appointment-filter-btn ${
+            staffRequestFilter === "pending" ? "active" : ""
+          }`}
+          onClick={() => {
+            setStaffRequestFilter("pending");
+            setStaffRequestError("");
+            setStaffRequestMessage("");
+          }}
+        >
+          Pending Requests
+          <span>{pendingStaffRequests.length}</span>
+        </button>
+
+        <button
+          type="button"
+          className={`appointment-filter-btn ${
+            staffRequestFilter === "resolved" ? "active" : ""
+          }`}
+          onClick={() => {
+            setStaffRequestFilter("resolved");
+            setStaffRequestError("");
+            setStaffRequestMessage("");
+          }}
+        >
+          Resolved Requests
+          <span>{resolvedStaffRequests.length}</span>
+        </button>
+      </div>
+
+      {/* Request list */}
+      <div className="table-panel">
+        <div className="page-heading">
+          <div>
+            <h3>
+              {staffRequestFilter === "pending"
+                ? "Pending Staff Requests"
+                : "Resolved Staff Requests"}
+            </h3>
+            <p>
+              {displayedStaffRequests.length} request(s)
+            </p>
+          </div>
+
+          <button
+            type="button"
+            className="reschedule-button"
+            onClick={async () => {
+              try {
+                setStaffRequestError("");
+                await refreshStaffRequests();
+              } catch (err) {
+                setStaffRequestError(
+                  "Unable to refresh staff requests."
+                );
+              }
+            }}
+          >
+            Refresh
+          </button>
+        </div>
+
+        {loading ? (
+          renderTableMessage("Loading staff requests...")
+        ) : displayedStaffRequests.length === 0 ? (
+          renderTableMessage(
+            staffRequestFilter === "pending"
+              ? "There are no pending staff requests."
+              : "There are no resolved staff requests."
+          )
+        ) : (
+          <div className="staff-request-list">
+            {displayedStaffRequests.map((request) => {
+              const patient = patients.find(
+                (item) =>
+                  Number(item.id) === Number(request.patient_id)
+              );
+
+              return (
+                <div className="staff-request-card" key={request.id}>
+                  <div className="staff-request-card-header">
+                    <div>
+                      <h3>Request #{request.id}</h3>
+                      <p>
+                        {patient
+                          ? patient.name
+                          : request.patient_id
+                          ? `Patient #${request.patient_id}`
+                          : "General Query"}
+                      </p>
+                    </div>
+
+                    <span
+                      className={`status-badge ${
+                        request.status?.toLowerCase() === "resolved"
+                          ? "available"
+                          : "unavailable"
+                      }`}
+                    >
+                      {request.status || "Pending"}
+                    </span>
+                  </div>
+
+                  <div className="staff-request-details">
+                    <p>
+                      <strong>Department:</strong>{" "}
+                      {request.department || "General Support"}
+                    </p>
+
+                    <p>
+                      <strong>Submitted:</strong>{" "}
+                      {formatStaffRequestDate(request.created_at)}
+                    </p>
+
+                    <p>
+                      <strong>Patient ID:</strong>{" "}
+                      {request.patient_id ?? "Not linked"}
+                    </p>
+                  </div>
+
+                  <div className="staff-request-query">
+                    <strong>Patient Query</strong>
+                    <p>{request.query}</p>
+                  </div>
+
+                  {request.status?.toLowerCase() === "resolved" ? (
+                    <div className="staff-resolution-note">
+                      <strong>Resolution Note</strong>
+                      <p>
+                        {request.resolution_note ||
+                          "No resolution note was provided."}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="staff-resolve-form">
+                      <label htmlFor={`resolution-${request.id}`}>
+                        Resolution Note
+                      </label>
+
+                      <textarea
+                        id={`resolution-${request.id}`}
+                        rows="3"
+                        placeholder="Enter how this request was handled..."
+                        value={resolutionNotes[request.id] || ""}
+                        onChange={(event) =>
+                          setResolutionNotes((previousNotes) => ({
+                            ...previousNotes,
+                            [request.id]: event.target.value
+                          }))
+                        }
+                      />
+
+                      <button
+                        type="button"
+                        className="book-button"
+                        onClick={() =>
+                          handleResolveStaffRequest(request.id)
+                        }
+                        disabled={resolvingRequestId === request.id}
+                      >
+                        {resolvingRequestId === request.id
+                          ? "Resolving..."
+                          : "Mark as Resolved"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+
   // AI Assistant page
   const renderAIAssistant = () => (
     <div className="management-section">
@@ -1925,6 +2556,8 @@ const renderDoctorsPage = () => (
           {activePage === "Patients" && renderPatientsPage()}
           {activePage === "Doctors" && renderDoctorsPage()}
           {activePage === "Appointments" && renderAppointmentsPage()}
+          {activePage === "Healthcare Services" && renderHealthcareServicesPage()}
+          {activePage === "Staff Escalation" && renderStaffEscalationPage()}
           {activePage === "AI Assistant" && renderAIAssistant()}
 
           <footer>

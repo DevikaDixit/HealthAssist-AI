@@ -3,6 +3,10 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, EmailStr
 
 
+# ==============================
+# PATIENT SCHEMAS
+# ==============================
+
 class PatientCreate(BaseModel):
     name: str
     email: EmailStr
@@ -24,6 +28,10 @@ class PatientResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+# ==============================
+# DOCTOR SCHEMAS
+# ==============================
+
 class DoctorCreate(BaseModel):
     name: str
     specialization: str
@@ -43,6 +51,10 @@ class DoctorResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+
+# ==============================
+# APPOINTMENT SCHEMAS
+# ==============================
 
 class AppointmentCreate(BaseModel):
     patient_id: int
@@ -78,15 +90,46 @@ class StaffRequestCreate(BaseModel):
 
 class StaffRequestUpdate(BaseModel):
     patient_id: int | None = None
-    query: str
-    status: str
+    query: str | None = None
+    status: str | None = None
+    resolution_note: str | None = None
 
 
 class StaffRequestResponse(BaseModel):
     id: int
     patient_id: int | None
     query: str
+    department: str
     status: str
+    resolution_note: str | None = None
     created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# ==============================
+# HEALTHCARE SERVICE SCHEMAS
+# ==============================
+
+class HealthcareServiceCreate(BaseModel):
+    name: str
+    department: str
+    description: str
+    available: bool = True
+
+
+class HealthcareServiceUpdate(BaseModel):
+    name: str
+    department: str
+    description: str
+    available: bool = True
+
+
+class HealthcareServiceResponse(BaseModel):
+    id: int
+    name: str
+    department: str
+    description: str
+    available: bool
 
     model_config = ConfigDict(from_attributes=True)

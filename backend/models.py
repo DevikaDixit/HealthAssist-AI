@@ -42,7 +42,6 @@ class Appointment(Base):
     )
 
     appointment_date = Column(DateTime, nullable=False)
-
     status = Column(String(30), default="pending")
 
 
@@ -59,6 +58,27 @@ class StaffRequest(Base):
 
     query = Column(Text, nullable=False)
 
+    department = Column(
+        String(100),
+        nullable=False,
+        default="General Support"
+    )
+
     status = Column(String(30), default="pending")
 
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    resolution_note = Column(Text, nullable=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+
+class HealthcareService(Base):
+    __tablename__ = "healthcare_services"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    department = Column(String(100), nullable=False)
+    description = Column(Text, nullable=False)
+    available = Column(Boolean, default=True)
