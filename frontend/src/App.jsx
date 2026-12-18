@@ -18,8 +18,15 @@ import {
   Bot
 } from "lucide-react";
 
-import { getPatients } from "./services/patientService";
-import { getDoctors } from "./services/doctorService";
+import {
+  getPatients,
+  getPatientById,
+  updatePatient
+} from "./services/patientService";
+import {
+  getDoctors,
+  checkDoctorAvailability
+} from "./services/doctorService";
 import {
   getAppointments,
   createAppointment,
@@ -36,7 +43,45 @@ function App() {
 
   // API data states
   const [patients, setPatients] = useState([]);
+  // Patient information states
+  const [patientSearch, setPatientSearch] = useState("");
+  const [selectedPatient, setSelectedPatient] = useState(null);
+  const [patientDetailsLoading, setPatientDetailsLoading] = useState(false);
+  const [patientDetailsError, setPatientDetailsError] = useState("");
+  // Patient edit states
+  const [isEditingPatient, setIsEditingPatient] = useState(false);
+  const [patientEditForm, setPatientEditForm] = useState({
+    name: "",
+    email: "",
+    phone: ""
+  });
+  const [patientUpdateLoading, setPatientUpdateLoading] = useState(false);
+  const [patientUpdateMessage, setPatientUpdateMessage] = useState("");
+  const [patientUpdateError, setPatientUpdateError] = useState("");
   const [doctors, setDoctors] = useState([]);
+  const [doctorSearch, setDoctorSearch] = useState("");
+  const [specializationFilter, setSpecializationFilter] = useState("All");
+  // Doctor availability checker states
+  const [selectedDoctor, setSelectedDoctor] = useState("");
+  const [selectedAppointmentDate, setSelectedAppointmentDate] = useState("");
+  const [availabilityResult, setAvailabilityResult] = useState(null);
+  const [availabilityLoading, setAvailabilityLoading] = useState(false);
+  const [availabilityError, setAvailabilityError] = useState("");
+  const specializations = [
+  ...new Set(doctors.map((doctor) => doctor.specialization).filter(Boolean))
+];
+
+const filteredDoctors = doctors.filter((doctor) => {
+  const matchesSearch = doctor.name
+    .toLowerCase()
+    .includes(doctorSearch.toLowerCase());
+
+  const matchesSpecialization =
+    specializationFilter === "All" ||
+    doctor.specialization === specializationFilter;
+
+  return matchesSearch && matchesSpecialization;
+});
   const [appointments, setAppointments] = useState([]);
   const [staffRequests, setStaffRequests] = useState([]);
 
@@ -52,6 +97,10 @@ function App() {
   const [rescheduleLoading, setRescheduleLoading] = useState(false);
   const [appointmentMessage, setAppointmentMessage] = useState("");
   const [appointmentError, setAppointmentError] = useState("");
+
+  // NEW: Appointment filter state
+  const [appointmentFilter, setAppointmentFilter] = useState("All");
+  const [selectedAppointmentDoctor, setSelectedAppointmentDoctor] = useState("");
 
   const [formData, setFormData] = useState({
     patient_id: "",
@@ -105,6 +154,58 @@ function App() {
     (request) => request.status?.toLowerCase() === "pending"
   ).length;
 
+  // NEW: Filter and sort appointments
+  
+const filteredAppointments = appointments
+  .filter((appointment) => {
+    const appointmentDate = new Date(appointment.appointment_date);
+    const now = new Date();
+
+    if (Number.isNaN(appointmentDate.getTime())) {
+      return false;
+    }
+
+    // Filter by selected doctor
+    if (
+      selectedAppointmentDoctor &&
+      appointment.doctor_id !== Number(selectedAppointmentDoctor)
+    ) {
+      return false;
+    }
+
+    if (appointmentFilter === "Upcoming") {
+      return appointmentDate >= now;
+    }
+
+    if (appointmentFilter === "Previous") {
+      return appointmentDate < now;
+    }
+
+    return true;
+  })
+  .sort((a, b) => {
+    const dateA = new Date(a.appointment_date);
+    const dateB = new Date(b.appointment_date);
+
+    if (appointmentFilter === "Previous") {
+      return dateB - dateA;
+    }
+
+    return dateA - dateB;
+  });
+
+
+  // Appointment filter counts
+  const upcomingCount = appointments.filter(
+    (appointment) =>
+      new Date(appointment.appointment_date) >= new Date()
+  ).length;
+
+  const previousCount = appointments.filter(
+    (appointment) =>
+      new Date(appointment.appointment_date) < new Date()
+  ).length;
+
   const menuItems = [
     { name: "Dashboard", icon: LayoutDashboard },
     { name: "Appointments", icon: CalendarDays },
@@ -141,6 +242,54 @@ function App() {
       [name]: value
     }));
   };
+  // Check doctor availability
+const handleCheckDoctorAvailability = async (event) => {
+  event.preventDefault();
+
+  setAvailabilityResult(null);
+  setAvailabilityError("");
+
+  if (!selectedDoctor || !selectedAppointmentDate) {
+    setAvailabilityError(
+      "Please select a doctor and appointment date."
+    );
+    return;
+  }
+
+  const appointmentDate = new Date(selectedAppointmentDate);
+
+  if (Number.isNaN(appointmentDate.getTime())) {
+    setAvailabilityError("Please select a valid date and time.");
+    return;
+  }
+
+  if (appointmentDate <= new Date()) {
+    setAvailabilityError(
+      "Please select a future appointment date and time."
+    );
+    return;
+  }
+
+  try {
+    setAvailabilityLoading(true);
+
+    const result = await checkDoctorAvailability(
+      Number(selectedDoctor),
+      appointmentDate.toISOString()
+    );
+
+    setAvailabilityResult(result);
+  } catch (err) {
+    console.error("Error checking doctor availability:", err);
+
+    setAvailabilityError(
+      err.response?.data?.detail ||
+      "Unable to check availability. Please try again."
+    );
+  } finally {
+    setAvailabilityLoading(false);
+  }
+};
 
   // Book appointment
   const handleBookAppointment = async (event) => {
@@ -223,7 +372,7 @@ function App() {
     }
   };
 
-  // Convert an appointment date into the value required by datetime-local.
+  // Convert appointment date to datetime-local format
   const toDateTimeLocal = (date) => {
     if (!date) return "";
 
@@ -240,7 +389,7 @@ function App() {
     return localDate.toISOString().slice(0, 16);
   };
 
-  // Open the rescheduling form for a selected appointment.
+  // Open rescheduling form
   const startRescheduling = (appointment) => {
     setAppointmentMessage("");
     setAppointmentError("");
@@ -248,7 +397,7 @@ function App() {
     setRescheduleDate(toDateTimeLocal(appointment.appointment_date));
   };
 
-  // Save the new appointment date and time.
+  // Save new appointment date and time
   const handleRescheduleAppointment = async (event, appointment) => {
     event.preventDefault();
 
@@ -323,7 +472,7 @@ function App() {
   const generateAssistantReply = (message) => {
     const query = message.toLowerCase();
 
-    // Emergency detection must take priority
+    // Emergency detection
     const emergencyKeywords = [
       "chest pain",
       "difficulty breathing",
@@ -336,9 +485,7 @@ function App() {
       "emergency"
     ];
 
-    if (
-      emergencyKeywords.some((word) => query.includes(word))
-    ) {
+    if (emergencyKeywords.some((word) => query.includes(word))) {
       return "This may be a medical emergency. Please seek immediate medical assistance. If you are in India, call 112 or contact your nearest emergency department. Do not wait for a chatbot response. I cannot assess or diagnose your condition.";
     }
 
@@ -468,14 +615,142 @@ function App() {
 
     setChatInput("");
   };
+  // Fetch selected patient details
+const handleSelectPatient = async (patientId) => {
+  setSelectedPatient(null);
+  setPatientDetailsError("");
 
+  try {
+    setPatientDetailsLoading(true);
+
+    const patientData = await getPatientById(patientId);
+
+    setSelectedPatient(patientData);
+  } catch (err) {
+    console.error("Error fetching patient details:", err);
+
+    setPatientDetailsError(
+      err.response?.data?.detail ||
+      "Unable to load patient details. Please try again."
+    );
+  } finally {
+    setPatientDetailsLoading(false);
+  }
+};
+
+// Open patient edit form
+const handleEditPatient = () => {
+  if (!selectedPatient) return;
+
+  setPatientEditForm({
+    name: selectedPatient.name || "",
+    email: selectedPatient.email || "",
+    phone: selectedPatient.phone || ""
+  });
+
+  setIsEditingPatient(true);
+  setPatientUpdateMessage("");
+  setPatientUpdateError("");
+};
+
+// Handle patient edit form changes
+const handlePatientEditChange = (event) => {
+  const { name, value } = event.target;
+
+  setPatientEditForm((previousData) => ({
+    ...previousData,
+    [name]: value
+  }));
+};
+
+// Save updated patient information
+const handleUpdatePatient = async (event) => {
+  event.preventDefault();
+
+  setPatientUpdateMessage("");
+  setPatientUpdateError("");
+
+  if (!patientEditForm.name.trim() || !patientEditForm.email.trim()) {
+    setPatientUpdateError("Name and email are required.");
+    return;
+  }
+
+  try {
+    setPatientUpdateLoading(true);
+
+    const updatedData = {
+      name: patientEditForm.name.trim(),
+      email: patientEditForm.email.trim(),
+      phone: patientEditForm.phone.trim() || null
+    };
+
+    const updatedPatient = await updatePatient(
+      selectedPatient.id,
+      updatedData
+    );
+
+    // Update the patient list
+    setPatients((previousPatients) =>
+      previousPatients.map((patient) =>
+        patient.id === updatedPatient.id
+          ? updatedPatient
+          : patient
+      )
+    );
+
+    // Update the selected patient details
+    setSelectedPatient(updatedPatient);
+
+    setIsEditingPatient(false);
+    setPatientUpdateMessage("Patient information updated successfully!");
+  } catch (err) {
+    console.error("Error updating patient:", err);
+
+    setPatientUpdateError(
+      err.response?.data?.detail ||
+      "Unable to update patient information. Please try again."
+    );
+  } finally {
+    setPatientUpdateLoading(false);
+  }
+};
   // Patients page
-  const renderPatientsPage = () => (
+  
+// Patients page
+const renderPatientsPage = () => {
+  const filteredPatients = patients.filter((patient) => {
+    const search = patientSearch.toLowerCase();
+
+    return (
+      patient.name?.toLowerCase().includes(search) ||
+      patient.email?.toLowerCase().includes(search) ||
+      patient.phone?.toLowerCase().includes(search) ||
+      String(patient.id).includes(search)
+    );
+  });
+
+  const patientAppointments = selectedPatient
+    ? appointments
+        .filter(
+          (appointment) =>
+            Number(appointment.patient_id) ===
+            Number(selectedPatient.id)
+        )
+        .sort(
+          (a, b) =>
+            new Date(b.appointment_date) -
+            new Date(a.appointment_date)
+        )
+    : [];
+
+  return (
     <div className="management-section">
       <div className="page-heading">
         <div>
           <h2>Patient Management</h2>
-          <p>View all registered patients from the database.</p>
+          <p>
+            Search patients, view their details and check appointment history.
+          </p>
         </div>
 
         <div className="record-count">
@@ -484,100 +759,537 @@ function App() {
         </div>
       </div>
 
-      <div className="table-panel">
-        {loading
-          ? renderTableMessage("Loading patient records...")
-          : error
-          ? renderTableMessage(error)
-          : patients.length === 0
-          ? renderTableMessage("No patients registered yet.")
-          : (
-            <div className="table-wrapper">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Patient ID</th>
-                    <th>Name</th>
-                    <th>Email</th>
-                    <th>Phone</th>
-                  </tr>
-                </thead>
+      {/* Patient Search */}
+      <div className="doctor-filter-panel">
+        <div className="doctor-search-box">
+          <input
+            type="text"
+            placeholder="Search by patient name, email, phone or ID..."
+            value={patientSearch}
+            onChange={(event) => {
+              setPatientSearch(event.target.value);
+              setSelectedPatient(null);
+              setPatientDetailsError("");
+            }}
+          />
+        </div>
+      </div>
 
-                <tbody>
-                  {patients.map((patient) => (
-                    <tr key={patient.id}>
-                      <td>#{patient.id}</td>
-                      <td className="primary-cell">{patient.name}</td>
-                      <td>{patient.email}</td>
-                      <td>{patient.phone}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+      {/* Patient List */}
+      <div className="table-panel">
+        {loading ? (
+          renderTableMessage("Loading patient records...")
+        ) : error ? (
+          renderTableMessage(error)
+        ) : filteredPatients.length === 0 ? (
+          renderTableMessage("No matching patients found.")
+        ) : (
+          <div className="table-wrapper">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Patient ID</th>
+                  <th>Name</th>
+                  <th>Email</th>
+                  <th>Phone</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                {filteredPatients.map((patient) => (
+                  <tr key={patient.id}>
+                    <td>#{patient.id}</td>
+
+                    <td className="primary-cell">
+                      {patient.name}
+                    </td>
+
+                    <td>{patient.email}</td>
+                    <td>{patient.phone}</td>
+
+                    <td>
+                      <button
+                        type="button"
+                        className="book-button"
+                        onClick={() =>
+                          handleSelectPatient(patient.id)
+                        }
+                      >
+                        View Details
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Selected Patient Details */}
+      {patientDetailsLoading && (
+        <div className="table-panel">
+          {renderTableMessage("Loading patient details...")}
+        </div>
+      )}
+
+      {patientDetailsError && (
+        <div className="appointment-alert error-alert">
+          {patientDetailsError}
+        </div>
+      )}
+
+      {selectedPatient && (
+        <>
+          <div className="patient-details-panel">
+            <div className="page-heading">
+              <div>
+                <h3>Patient Details</h3>
+                <p>Registered patient information.</p>
+              </div>
+
+              <span className="status-badge available">
+                Patient #{selectedPatient.id}
+              </span>
+            </div>
+
+            <div className="patient-details-grid">
+              <div>
+                <span>Full Name</span>
+                <strong>{selectedPatient.name}</strong>
+              </div>
+
+              <div>
+                <span>Email Address</span>
+                <strong>{selectedPatient.email}</strong>
+              </div>
+
+              <div>
+                <span>Phone Number</span>
+                <strong>{selectedPatient.phone}</strong>
+              </div>
+
+              <div>
+                <span>Patient ID</span>
+                <strong>#{selectedPatient.id}</strong>
+              </div>
+            </div>
+          </div>
+          {/* Edit Patient Button */}
+          <div className="patient-edit-actions">
+            {!isEditingPatient && (
+              <button
+                type="button"
+                className="book-button"
+                onClick={handleEditPatient}
+              >
+                Edit Patient Information
+              </button>
+            )}
+          </div>
+
+          {/* Update Messages */}
+          {patientUpdateMessage && (
+            <div className="appointment-alert success-alert">
+              {patientUpdateMessage}
             </div>
           )}
-      </div>
+
+          {patientUpdateError && (
+            <div className="appointment-alert error-alert">
+              {patientUpdateError}
+            </div>
+          )}
+
+          {/* Patient Edit Form */}
+          {isEditingPatient && (
+            <div className="patient-edit-form">
+              <h3>Edit Patient Information</h3>
+
+              <form onSubmit={handleUpdatePatient}>
+                <div className="form-group">
+                  <label htmlFor="edit-patient-name">Patient Name</label>
+                  <input
+                    type="text"
+                    id="edit-patient-name"
+                    name="name"
+                    value={patientEditForm.name}
+                    onChange={handlePatientEditChange}
+                    required
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label htmlFor="edit-patient-email">Email Address</label>
+                  <input
+                    type="email"
+                    id="edit-patient-email"
+                    name="email"
+                    value={patientEditForm.email}
+                    onChange={handlePatientEditChange}
+                    required
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label htmlFor="edit-patient-phone">Phone Number</label>
+                  <input
+                    type="tel"
+                    id="edit-patient-phone"
+                    name="phone"
+                    value={patientEditForm.phone}
+                    onChange={handlePatientEditChange}
+                  />
+                </div>
+
+                <div className="patient-edit-buttons">
+                  <button
+                    type="submit"
+                    className="book-button"
+                    disabled={patientUpdateLoading}
+                  >
+                    {patientUpdateLoading ? "Saving..." : "Save Changes"}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="reschedule-button"
+                    onClick={() => {
+                      setIsEditingPatient(false);
+                      setPatientUpdateError("");
+                      setPatientUpdateMessage("");
+                    }}
+                    disabled={patientUpdateLoading}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* Patient Appointment History */}
+          <div className="table-panel patient-history-panel">
+            <div className="page-heading">
+              <div>
+                <h3>Appointment History</h3>
+                <p>
+                  Appointments associated with this patient.
+                </p>
+              </div>
+
+              <div className="record-count">
+                <CalendarDays size={18} />
+                {patientAppointments.length} Appointments
+              </div>
+            </div>
+
+            {patientAppointments.length === 0 ? (
+              renderTableMessage(
+                "No appointment history found for this patient."
+              )
+            ) : (
+              <div className="table-wrapper">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Appointment ID</th>
+                      <th>Doctor</th>
+                      <th>Specialization</th>
+                      <th>Date and Time</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+
+                  <tbody>
+                    {patientAppointments.map((appointment) => {
+                      const doctor = doctors.find(
+                        (item) =>
+                          Number(item.id) ===
+                          Number(appointment.doctor_id)
+                      );
+
+                      return (
+                        <tr key={appointment.id}>
+                          <td>#{appointment.id}</td>
+
+                          <td className="primary-cell">
+                            {doctor?.name || "Unknown Doctor"}
+                          </td>
+
+                          <td>
+                            {doctor?.specialization || "Not available"}
+                          </td>
+
+                          <td>
+                            {formatAppointmentDate(
+                              appointment.appointment_date
+                            )}
+                          </td>
+
+                          <td>
+                            <span
+                              className={`status-badge ${
+                                appointment.status?.toLowerCase() ===
+                                "cancelled"
+                                  ? "unavailable"
+                                  : "available"
+                              }`}
+                            >
+                              {appointment.status || "Pending"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
+};
+
 
   // Doctors page
-  const renderDoctorsPage = () => (
-    <div className="management-section">
-      <div className="page-heading">
-        <div>
-          <h2>Doctor Management</h2>
-          <p>View doctors and their current availability.</p>
-        </div>
-
-        <div className="record-count">
-          <Stethoscope size={18} />
-          {loading ? "Loading..." : `${doctors.length} Doctors`}
-        </div>
+  
+const renderDoctorsPage = () => (
+  <div className="management-section">
+    <div className="page-heading">
+      <div>
+        <h2>Doctor Management</h2>
+        <p>Search doctors and check their current availability.</p>
       </div>
 
-      <div className="table-panel">
-        {loading
-          ? renderTableMessage("Loading doctor records...")
-          : error
-          ? renderTableMessage(error)
-          : doctors.length === 0
-          ? renderTableMessage("No doctors registered yet.")
-          : (
-            <div className="table-wrapper">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Doctor ID</th>
-                    <th>Name</th>
-                    <th>Specialization</th>
-                    <th>Availability</th>
-                  </tr>
-                </thead>
-
-                <tbody>
-                  {doctors.map((doctor) => (
-                    <tr key={doctor.id}>
-                      <td>#{doctor.id}</td>
-                      <td className="primary-cell">{doctor.name}</td>
-                      <td>{doctor.specialization}</td>
-                      <td>
-                        <span
-                          className={`status-badge ${
-                            doctor.available ? "available" : "unavailable"
-                          }`}
-                        >
-                          {doctor.available ? "Available" : "Unavailable"}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+      <div className="record-count">
+        <Stethoscope size={18} />
+        {loading ? "Loading..." : `${filteredDoctors.length} Doctors`}
       </div>
     </div>
-  );
+
+    {/* Doctor Search and Filter */}
+    <div className="doctor-filter-panel">
+      <div className="doctor-search-box">
+        <input
+          type="text"
+          placeholder="Search doctor by name..."
+          value={doctorSearch}
+          onChange={(e) => setDoctorSearch(e.target.value)}
+        />
+      </div>
+
+      <div className="doctor-specialization-filter">
+        <select
+          value={specializationFilter}
+          onChange={(e) => setSpecializationFilter(e.target.value)}
+        >
+          <option value="All">All Specializations</option>
+
+          {specializations.map((specialization) => (
+            <option key={specialization} value={specialization}>
+              {specialization}
+            </option>
+          ))}
+        </select>
+      </div>
+    </div>
+
+    {/* Doctor Availability Checker */}
+    <div className="doctor-availability-panel">
+      <div className="availability-heading">
+        <h3>Check Doctor Availability</h3>
+        <p>
+          Select a doctor and appointment date to check availability.
+        </p>
+      </div>
+
+      <form
+        className="availability-form"
+        onSubmit={handleCheckDoctorAvailability}
+      >
+        <div className="form-group">
+          <label htmlFor="availability-doctor">
+            Select Doctor
+          </label>
+
+          <select
+            id="availability-doctor"
+            value={selectedDoctor}
+            onChange={(event) => {
+              setSelectedDoctor(event.target.value);
+              setAvailabilityResult(null);
+              setAvailabilityError("");
+            }}
+            required
+          >
+            <option value="">Choose a doctor</option>
+
+            {doctors.map((doctor) => (
+              <option key={doctor.id} value={doctor.id}>
+                {doctor.name} - {doctor.specialization}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="form-group">
+          <label htmlFor="availability-date">
+            Appointment Date and Time
+          </label>
+
+          <input
+            type="datetime-local"
+            id="availability-date"
+            value={selectedAppointmentDate}
+            min={toDateTimeLocal(new Date())}
+            onChange={(event) => {
+              setSelectedAppointmentDate(event.target.value);
+              setAvailabilityResult(null);
+              setAvailabilityError("");
+            }}
+            required
+          />
+        </div>
+
+        <button
+          type="submit"
+          className="book-button"
+          disabled={availabilityLoading || loading}
+        >
+          {availabilityLoading
+            ? "Checking..."
+            : "Check Availability"}
+        </button>
+      </form>
+
+      {availabilityError && (
+        <div className="appointment-alert error-alert">
+          {availabilityError}
+        </div>
+      )}
+
+      {availabilityResult && (
+        <div
+          className={`availability-result ${
+            availabilityResult.available
+              ? "available"
+              : "unavailable"
+          }`}
+        >
+          <h4>
+            {availabilityResult.available
+              ? "Doctor is Available"
+              : "Doctor is Not Available"}
+          </h4>
+
+          <p>
+            {availabilityResult.message ||
+              (availabilityResult.available
+                ? "The selected doctor is available for this slot."
+                : "The selected doctor is not available for this slot.")}
+          </p>
+
+          <p>
+            <strong>Doctor:</strong>{" "}
+            {availabilityResult.doctor_name ||
+              doctors.find(
+                (doctor) =>
+                  doctor.id === Number(selectedDoctor)
+              )?.name}
+          </p>
+
+          <p>
+            <strong>Appointment:</strong>{" "}
+            {formatAppointmentDate(
+              availabilityResult.appointment_date ||
+              new Date(selectedAppointmentDate).toISOString()
+            )}
+          </p>
+        </div>
+      )}
+    </div>
+
+
+    <div className="table-panel">
+      {loading
+        ? renderTableMessage("Loading doctor records...")
+        : error
+        ? renderTableMessage(error)
+        : doctors.length === 0
+        ? renderTableMessage("No doctors registered yet.")
+        : filteredDoctors.length === 0
+        ? renderTableMessage("No doctors match your search or filter.")
+        : (
+          <div className="table-wrapper">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Doctor ID</th>
+                  <th>Name</th>
+                  <th>Specialization</th>
+                  <th>Availability</th>
+                  <th>Total Appointments</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                {filteredDoctors.map((doctor) => {
+                const doctorAppointments = appointments.filter(
+                  (appointment) =>
+                    appointment.doctor_id === doctor.id &&
+                    appointment.status?.toLowerCase() !== "cancelled"
+                );
+
+                return (
+                  <tr key={doctor.id}>
+                    <td>#{doctor.id}</td>
+
+                    <td className="primary-cell">
+                      {doctor.name}
+                    </td>
+
+                    <td>{doctor.specialization}</td>
+
+                    <td>
+                      <span
+                        className={`status-badge ${
+                          doctor.available ? "available" : "unavailable"
+                        }`}
+                      >
+                        {doctor.available ? "Available" : "Unavailable"}
+                      </span>
+                    </td>
+
+                    <td>{doctorAppointments.length}</td>
+
+                    <td>
+                      <button
+                        type="button"
+                        className="book-button"
+                        onClick={() => {
+                          setSelectedAppointmentDoctor(String(doctor.id));
+                          setAppointmentFilter("All");
+                          setActivePage("Appointments");
+                        }}
+                      >
+                        View Appointments
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+              </tbody>
+            </table>
+          </div>
+        )}
+    </div>
+  </div>
+);
 
   // Appointment Management page
   const renderAppointmentsPage = () => (
@@ -585,7 +1297,25 @@ function App() {
       <div className="page-heading">
         <div>
           <h2>Appointment Management</h2>
-          <p>View, book and manage patient appointments.</p>
+          <p>
+            {selectedAppointmentDoctor
+              ? `Appointments for ${
+                  doctors.find(
+                    (doctor) =>
+                      doctor.id === Number(selectedAppointmentDoctor)
+                  )?.name || "Selected Doctor"
+                }`
+              : "View, book and manage patient appointments."}
+          </p>
+          {selectedAppointmentDoctor && (
+            <button
+              type="button"
+              className="reschedule-button"
+              onClick={() => setSelectedAppointmentDoctor("")}
+            >
+              Show All Doctors' Appointments
+            </button>
+          )}
         </div>
 
         <div className="appointment-heading-actions">
@@ -685,6 +1415,7 @@ function App() {
                   name="appointment_date"
                   value={formData.appointment_date}
                   onChange={handleFormChange}
+                  min={toDateTimeLocal(new Date())}
                   required
                 />
               </div>
@@ -701,14 +1432,46 @@ function App() {
         </div>
       )}
 
+      {/* NEW: Appointment Filter Tabs */}
+      <div className="appointment-filter-tabs">
+        {["All", "Upcoming", "Previous"].map((filter) => (
+          <button
+            key={filter}
+            type="button"
+            className={`appointment-filter-btn ${
+              appointmentFilter === filter ? "active" : ""
+            }`}
+            onClick={() => setAppointmentFilter(filter)}
+          >
+            {filter === "All"
+              ? "All Appointments"
+              : `${filter} Appointments`}
+
+            <span>
+              {filter === "All"
+                ? appointments.length
+                : filter === "Upcoming"
+                ? upcomingCount
+                : previousCount}
+            </span>
+          </button>
+        ))}
+      </div>
+
       {/* Appointment Table */}
       <div className="table-panel">
         {loading
           ? renderTableMessage("Loading appointment records...")
           : error
           ? renderTableMessage(error)
-          : appointments.length === 0
-          ? renderTableMessage("No appointments found. Book your first appointment!")
+          : filteredAppointments.length === 0
+          ? renderTableMessage(
+              appointmentFilter === "Upcoming"
+                ? "No upcoming appointments found."
+                : appointmentFilter === "Previous"
+                ? "No previous appointments found."
+                : "No appointments found. Book your first appointment!"
+            )
           : (
             <div className="table-wrapper">
               <table className="data-table">
@@ -724,7 +1487,7 @@ function App() {
                 </thead>
 
                 <tbody>
-                  {appointments.map((appointment) => {
+                  {filteredAppointments.map((appointment) => {
                     const patient = patients.find(
                       (item) => item.id === appointment.patient_id
                     );
@@ -816,15 +1579,18 @@ function App() {
                               <label htmlFor={`reschedule-date-${appointment.id}`}>
                                 New date and time
                               </label>
+
                               <input
                                 type="datetime-local"
                                 id={`reschedule-date-${appointment.id}`}
                                 value={rescheduleDate}
+                                min={toDateTimeLocal(new Date())}
                                 onChange={(event) =>
                                   setRescheduleDate(event.target.value)
                                 }
                                 required
                               />
+
                               <button
                                 type="submit"
                                 className="save-reschedule-button"

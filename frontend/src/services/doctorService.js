@@ -13,6 +13,23 @@ export const getDoctorById = async (id) => {
   return response.data;
 };
 
+// Check doctor availability for a particular date and time
+export const checkDoctorAvailability = async (
+  doctorId,
+  appointmentDate
+) => {
+  const response = await API.get(
+    `/doctors/${doctorId}/availability`,
+    {
+      params: {
+        appointment_date: appointmentDate,
+      },
+    }
+  );
+
+  return response.data;
+};
+
 // Create doctor
 export const createDoctor = async (doctorData) => {
   const response = await API.post("/doctors/", doctorData);
