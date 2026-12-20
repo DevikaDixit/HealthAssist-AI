@@ -43,6 +43,7 @@ import {
 } from "./services/healthcareService";
 
 import "./App.css";
+import API from "./services/api";
 
 function App() {
   const [activePage, setActivePage] = useState("Dashboard");
@@ -162,15 +163,33 @@ const filteredHealthcareServices = healthcareServices.filter(
     appointment_date: ""
   });
 
-  // AI Assistant chat states
-  const [chatMessages, setChatMessages] = useState([
-    {
-      sender: "ai",
-      text: "Hello! Welcome to HealthAssist AI. How can I help you today?"
-    }
-  ]);
+// AI Assistant chat states
+const [chatMessages, setChatMessages] = useState([
+  {
+    sender: "ai",
+    text: "Hello! Welcome to HealthAssist AI. How can I help you today?"
+  }
+]);
 
-  const [chatInput, setChatInput] = useState("");
+const [chatInput, setChatInput] = useState("");
+const [chatLoading, setChatLoading] = useState(false);
+
+// AI appointment booking session
+const [chatSessionId, setChatSessionId] = useState(
+  () => `healthassist-${Date.now()}-${Math.random().toString(36).slice(2)}`
+);
+
+// Patient identification
+const [requiresPatientIdentification, setRequiresPatientIdentification] =
+  useState(false);
+
+const [identificationForm, setIdentificationForm] = useState({
+  patient_id: "",
+  email: ""
+});
+
+const [identificationLoading, setIdentificationLoading] = useState(false);
+const [identificationError, setIdentificationError] = useState("");
 
   // Fetch dashboard data
   useEffect(() => {
@@ -764,51 +783,227 @@ const handleCheckDoctorAvailability = async (event) => {
   };
 
   // Send chat message
-  const handleSendMessage = (event) => {
-    event.preventDefault();
+// Send message to the Groq-powered backend AI agent
+const handleSendMessage = async (event) => {
+  event.preventDefault();
 
-    const message = chatInput.trim();
+  const message = chatInput.trim();
 
-    if (!message) return;
+  if (!message || chatLoading) return;
 
-    const patientMessage = {
+  setChatMessages((previousMessages) => [
+    ...previousMessages,
+    {
       sender: "user",
       text: message
-    };
+    }
+  ]);
 
-    const assistantMessage = {
-      sender: "ai",
-      text: generateAssistantReply(message)
-    };
+  setChatInput("");
+  setChatLoading(true);
+
+  try {
+    const response = await API.post("/ai/chat", {
+      message: message,
+      session_id: chatSessionId
+    });
+
+    const data = response.data;
+
+    const assistantReply =
+      data?.reply ||
+      "I couldn't generate a response. Please try again.";
+
+    if (data?.requires_identification) {
+      setRequiresPatientIdentification(true);
+    }
 
     setChatMessages((previousMessages) => [
       ...previousMessages,
-      patientMessage,
-      assistantMessage
+      {
+         sender: "ai",
+    text: assistantReply,
+    bookingStatus: data?.booking_status || null,
+    reschedulingStatus: data?.rescheduling_status || null,
+    cancellationStatus: data?.cancellation_status || null,
+    actionId: data?.action_id || null
+      }
     ]);
 
-    setChatInput("");
-  };
-  // Fetch selected patient details
-const handleSelectPatient = async (patientId) => {
-  setSelectedPatient(null);
-  setPatientDetailsError("");
+  } catch (err) {
+    console.error("AI Chat Error:", err);
+
+    const errorMessage =
+      err.response?.data?.detail ||
+      "Unable to connect to the AI assistant. Please try again.";
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text: errorMessage
+      }
+    ]);
+
+  } finally {
+    setChatLoading(false);
+  }
+};
+
+// Identify patient before using AI appointment booking
+const handleIdentifyPatient = async (event) => {
+  event.preventDefault();
+
+  setIdentificationError("");
+
+  if (
+    !identificationForm.patient_id ||
+    !identificationForm.email.trim()
+  ) {
+    setIdentificationError(
+      "Please enter your patient ID and registered email."
+    );
+    return;
+  }
 
   try {
-    setPatientDetailsLoading(true);
+    setIdentificationLoading(true);
 
-    const patientData = await getPatientById(patientId);
+    const response = await API.post("/ai/identify-patient", {
+      session_id: chatSessionId,
+      patient_id: Number(identificationForm.patient_id),
+      email: identificationForm.email.trim()
+    });
 
-    setSelectedPatient(patientData);
+    if (response.data?.session_id) {
+      setChatSessionId(response.data.session_id);
+    }
+
+    setRequiresPatientIdentification(false);
+
+    setIdentificationForm({
+      patient_id: "",
+      email: ""
+    });
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text:
+          response.data?.message ||
+          "Patient identification successful. Please send your appointment booking request again."
+      }
+    ]);
+
   } catch (err) {
-    console.error("Error fetching patient details:", err);
+    console.error("Patient identification error:", err);
 
-    setPatientDetailsError(
+    setIdentificationError(
       err.response?.data?.detail ||
-      "Unable to load patient details. Please try again."
+      "Patient identification failed. Please check your details."
     );
+
   } finally {
-    setPatientDetailsLoading(false);
+    setIdentificationLoading(false);
+  }
+};
+// Confirm AI appointment booking
+const handleConfirmAIBooking = async (actionId) => {
+  if (!actionId || chatLoading) return;
+
+  try {
+    setChatLoading(true);
+
+    const response = await API.post("/ai/confirm-booking", {
+      session_id: chatSessionId,
+      action_id: actionId
+    });
+
+    const data = response.data;
+
+    const successMessage =
+      data?.message ||
+      data?.reply ||
+      `Appointment booked successfully! Appointment ID: ${
+        data?.appointment_id || "Created"
+      }`;
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text: successMessage
+      }
+    ]);
+
+    await refreshAppointments();
+
+  } catch (err) {
+    console.error("AI booking confirmation error:", err);
+
+    const errorMessage =
+      err.response?.data?.detail ||
+      "Unable to confirm this appointment. Please try again.";
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text: errorMessage
+      }
+    ]);
+
+  } finally {
+    setChatLoading(false);
+  }
+};
+
+const handleConfirmAIAction = async (actionId, actionType) => {
+  if (!actionId || chatLoading) return;
+
+  try {
+    setChatLoading(true);
+
+    const response = await API.post("/ai/confirm-action", {
+      session_id: chatSessionId,
+      action_id: actionId
+    });
+
+    const data = response.data;
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text:
+          data?.message ||
+          `Your appointment ${actionType} was successful.`
+      }
+    ]);
+
+    await refreshAppointments();
+
+  } catch (err) {
+    console.error(
+      `AI ${actionType} confirmation error:`,
+      err
+    );
+
+    const errorMessage =
+      err.response?.data?.detail ||
+      `Unable to ${actionType} your appointment. Please try again.`;
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text: errorMessage
+      }
+    ]);
+
+  } finally {
+    setChatLoading(false);
   }
 };
 
@@ -2289,12 +2484,41 @@ const renderStaffEscalationPage = () => {
               )}
 
               <div className="message-bubble">
-                {message.text.split("\n").map((line, lineIndex) => (
-                  <div key={lineIndex}>
-                    {line || "\u00A0"}
-                  </div>
-                ))}
-              </div>
+  {message.text.split("\n").map((line, lineIndex) => (
+    <div key={lineIndex}>
+      {line || "\u00A0"}
+    </div>
+  ))}
+
+  {message.bookingStatus === "awaiting_confirmation" &&
+    message.actionId && (
+      <button
+        type="button"
+        className="book-button"
+        onClick={() => handleConfirmAIBooking(message.actionId)}
+        disabled={chatLoading}
+        style={{ marginTop: "12px" }}
+      >
+        {chatLoading ? "Processing..." : "Confirm Booking"}
+      </button>
+    )}
+
+{message.reschedulingStatus === "awaiting_confirmation" &&
+  message.actionId && (
+    <button
+      type="button"
+      className="book-button"
+      onClick={() =>
+        handleConfirmAIAction(message.actionId, "rescheduling")
+      }
+      disabled={chatLoading}
+      style={{ marginTop: "12px" }}
+    >
+      {chatLoading ? "Processing..." : "Confirm Rescheduling"}
+    </button>
+  )}
+
+</div>
 
               {message.sender === "user" && (
                 <div className="message-avatar user-avatar">
@@ -2303,8 +2527,88 @@ const renderStaffEscalationPage = () => {
               )}
             </div>
           ))}
-        </div>
+          {chatLoading && (
+  <div className="chat-message ai-message">
+    <div className="message-avatar">
+      <Bot size={19} />
+    </div>
 
+    <div className="message-bubble">
+      Thinking...
+    </div>
+  </div>
+)}
+        </div>
+        {/* Patient Identification Form */}
+{requiresPatientIdentification && (
+  <div className="booking-panel">
+    <h3>Patient Identification</h3>
+
+    <p>
+      Please verify your registered patient details before
+      using AI appointment booking.
+    </p>
+
+    <form onSubmit={handleIdentifyPatient}>
+      <div className="form-group">
+        <label htmlFor="ai-patient-id">
+          Patient ID
+        </label>
+
+        <input
+          type="number"
+          id="ai-patient-id"
+          min="1"
+          value={identificationForm.patient_id}
+          onChange={(event) =>
+            setIdentificationForm((previous) => ({
+              ...previous,
+              patient_id: event.target.value
+            }))
+          }
+          placeholder="Enter your patient ID"
+          required
+        />
+      </div>
+
+      <div className="form-group">
+        <label htmlFor="ai-patient-email">
+          Registered Email
+        </label>
+
+        <input
+          type="email"
+          id="ai-patient-email"
+          value={identificationForm.email}
+          onChange={(event) =>
+            setIdentificationForm((previous) => ({
+              ...previous,
+              email: event.target.value
+            }))
+          }
+          placeholder="Enter your registered email"
+          required
+        />
+      </div>
+
+      {identificationError && (
+        <div className="appointment-alert error-alert">
+          {identificationError}
+        </div>
+      )}
+
+      <button
+        type="submit"
+        className="book-button"
+        disabled={identificationLoading}
+      >
+        {identificationLoading
+          ? "Verifying..."
+          : "Verify Patient"}
+      </button>
+    </form>
+  </div>
+)}
         <div className="chat-suggestions">
           <p>Try asking:</p>
 
@@ -2351,10 +2655,14 @@ const renderStaffEscalationPage = () => {
 
           <button
             type="submit"
-            disabled={!chatInput.trim()}
+            disabled={!chatInput.trim() || chatLoading}
             aria-label="Send message"
           >
-            <Send size={19} />
+            {chatLoading ? (
+              <span>...</span>
+            ) : (
+              <Send size={19} />
+            )}
           </button>
         </form>
 

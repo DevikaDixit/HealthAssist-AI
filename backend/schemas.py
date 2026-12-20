@@ -1,6 +1,6 @@
 
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 # ==============================
@@ -133,3 +133,36 @@ class HealthcareServiceResponse(BaseModel):
     available: bool
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class AIChatRequest(BaseModel):
+    message: str = Field(
+        min_length=1,
+        max_length=4000
+    )
+
+    session_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100
+    )
+
+
+
+class AIConfirmBookingRequest(BaseModel):
+    session_id: str
+    action_id: int
+
+class AIAppointmentActionRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=100)
+    appointment_id: int = Field(gt=0)
+
+
+class AIConfirmActionRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=100)
+    action_id: int = Field(gt=0)
+
+class AIIdentifyPatientRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=100)
+    patient_id: int = Field(gt=0)
+    email: EmailStr

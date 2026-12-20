@@ -1,5 +1,6 @@
 
-from datetime import datetime
+from datetime import datetime, date, time, timedelta
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,23 +13,28 @@ from schemas import (
     AppointmentCreate, AppointmentUpdate, AppointmentResponse,
     StaffRequestCreate, StaffRequestUpdate, StaffRequestResponse,
     HealthcareServiceCreate, HealthcareServiceUpdate,
-    HealthcareServiceResponse
+    HealthcareServiceResponse,
+    AIChatRequest,
+    AIConfirmBookingRequest,
+    AIIdentifyPatientRequest,
+    AIConfirmActionRequest
 )
 
 import models
 from database import engine, get_db
+import logging
+import re
 
+from pydantic import BaseModel, Field
+from services.ai_service import (
+    generate_ai_response,
+    extract_booking_details
+)
+from services.agent_service import generate_agent_response
 
-# =================================
-# CREATE DATABASE TABLES
-# =================================
-
+# Create database tables
 models.Base.metadata.create_all(bind=engine)
 
-
-# =================================
-# FASTAPI APPLICATION
-# =================================
 
 app = FastAPI(
     title="HealthAssist AI",
@@ -37,10 +43,7 @@ app = FastAPI(
 )
 
 
-# =================================
-# CORS CONFIGURATION
-# =================================
-
+# React frontend connection
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
@@ -49,7 +52,119 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+logger = logging.getLogger(__name__)
 
+
+# =================================
+# APPOINTMENT SCHEDULING SETTINGS
+# =================================
+
+HOSPITAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+WORKING_START = time(9, 0)
+WORKING_END = time(18, 0)
+
+SLOT_DURATION_MINUTES = 30
+
+ACTIVE_APPOINTMENT_STATUSES = ["pending", "confirmed"]
+
+
+def normalize_appointment_datetime(appointment_date: datetime) -> datetime:
+    """
+    Convert timezone-aware appointment dates to Indian local time.
+    Store appointment dates as timezone-naive Indian local time.
+    """
+
+    if appointment_date.tzinfo is not None:
+        appointment_date = appointment_date.astimezone(
+            HOSPITAL_TIMEZONE
+        ).replace(tzinfo=None)
+
+    return appointment_date
+
+
+def validate_appointment_slot(appointment_date: datetime):
+    """
+    Validate working day, working hours,
+    30-minute intervals and future appointment time.
+    """
+
+    appointment_date = normalize_appointment_datetime(
+        appointment_date
+    )
+
+    # Monday = 0, Sunday = 6
+    if appointment_date.weekday() == 6:
+        raise HTTPException(
+            status_code=400,
+            detail="Appointments are not available on Sundays."
+        )
+
+    appointment_time = appointment_date.time()
+
+    # Check working hours
+    if not (WORKING_START <= appointment_time < WORKING_END):
+        raise HTTPException(
+            status_code=400,
+            detail="Appointments are available only between 9 AM and 6 PM."
+        )
+
+    # Check 30-minute boundaries
+    if (
+        appointment_date.minute % SLOT_DURATION_MINUTES != 0
+        or appointment_date.second != 0
+        or appointment_date.microsecond != 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Appointments must start at 30-minute intervals."
+        )
+
+    # Check that appointment is in the future
+    current_time = datetime.now(HOSPITAL_TIMEZONE).replace(
+        tzinfo=None
+    )
+
+    if appointment_date <= current_time:
+        raise HTTPException(
+            status_code=400,
+            detail="Please select a future appointment slot."
+        )
+
+    return appointment_date
+
+
+def generate_daily_slots(appointment_day: date):
+    """
+    Generate all 18 appointment slots for one day.
+    """
+
+    slots = []
+
+    current_datetime = datetime.combine(
+        appointment_day,
+        WORKING_START
+    )
+
+    end_datetime = datetime.combine(
+        appointment_day,
+        WORKING_END
+    )
+
+    while current_datetime < end_datetime:
+
+        slot_end = current_datetime + timedelta(
+            minutes=SLOT_DURATION_MINUTES
+        )
+
+        slots.append({
+            "start": current_datetime,
+            "end": slot_end
+        })
+
+        current_datetime = slot_end
+
+    return slots
 # =================================
 # HOME AND HEALTH APIs
 # =================================
@@ -83,6 +198,7 @@ def database_check(db: Session = Depends(get_db)):
 # PATIENT CRUD APIs
 # =================================
 
+# 1. Create Patient
 @app.post("/patients/", response_model=PatientResponse)
 def create_patient(
     patient: PatientCreate,
@@ -111,11 +227,13 @@ def create_patient(
     return new_patient
 
 
+# 2. Get All Patients
 @app.get("/patients/", response_model=list[PatientResponse])
 def get_patients(db: Session = Depends(get_db)):
     return db.query(models.Patient).all()
 
 
+# 3. Get Patient By ID
 @app.get("/patients/{patient_id}", response_model=PatientResponse)
 def get_patient(
     patient_id: int,
@@ -134,6 +252,7 @@ def get_patient(
     return patient
 
 
+# 4. Update Patient
 @app.put("/patients/{patient_id}", response_model=PatientResponse)
 def update_patient(
     patient_id: int,
@@ -171,6 +290,7 @@ def update_patient(
     return patient
 
 
+# 5. Delete Patient
 @app.delete("/patients/{patient_id}")
 def delete_patient(
     patient_id: int,
@@ -196,6 +316,7 @@ def delete_patient(
 # DOCTOR CRUD APIs
 # =================================
 
+# 1. Create Doctor
 @app.post("/doctors/", response_model=DoctorResponse)
 def create_doctor(
     doctor: DoctorCreate,
@@ -214,11 +335,13 @@ def create_doctor(
     return new_doctor
 
 
+# 2. Get All Doctors
 @app.get("/doctors/", response_model=list[DoctorResponse])
 def get_doctors(db: Session = Depends(get_db)):
     return db.query(models.Doctor).all()
 
 
+# 3. Get Doctor By ID
 @app.get("/doctors/{doctor_id}", response_model=DoctorResponse)
 def get_doctor(
     doctor_id: int,
@@ -237,12 +360,17 @@ def get_doctor(
     return doctor
 
 
+# =================================
+# DOCTOR AVAILABILITY CHECK API
+# =================================
+
 @app.get("/doctors/{doctor_id}/availability")
 def check_doctor_availability(
     doctor_id: int,
     appointment_date: datetime,
     db: Session = Depends(get_db)
 ):
+    # Check whether doctor exists
     doctor = db.query(models.Doctor).filter(
         models.Doctor.id == doctor_id
     ).first()
@@ -253,6 +381,7 @@ def check_doctor_availability(
             detail="Doctor not found"
         )
 
+    # Check doctor's general availability
     if not doctor.available:
         return {
             "doctor_id": doctor.id,
@@ -262,6 +391,7 @@ def check_doctor_availability(
             "message": "Doctor is currently unavailable"
         }
 
+    # Check existing appointments at the requested time
     existing_appointment = db.query(models.Appointment).filter(
         models.Appointment.doctor_id == doctor_id,
         models.Appointment.appointment_date == appointment_date,
@@ -286,6 +416,7 @@ def check_doctor_availability(
     }
 
 
+# 4. Update Doctor
 @app.put("/doctors/{doctor_id}", response_model=DoctorResponse)
 def update_doctor(
     doctor_id: int,
@@ -312,6 +443,7 @@ def update_doctor(
     return doctor
 
 
+# 5. Delete Doctor
 @app.delete("/doctors/{doctor_id}")
 def delete_doctor(
     doctor_id: int,
@@ -332,16 +464,126 @@ def delete_doctor(
 
     return {"message": "Doctor deleted successfully"}
 
+# =================================
+# DOCTOR DAILY APPOINTMENT SLOTS API
+# =================================
 
+@app.get("/doctors/{doctor_id}/slots")
+def get_doctor_slots(
+    doctor_id: int,
+    appointment_day: date,
+    db: Session = Depends(get_db)
+):
+
+    # Check doctor
+    doctor = db.query(models.Doctor).filter(
+        models.Doctor.id == doctor_id
+    ).first()
+
+    if not doctor:
+        raise HTTPException(
+            status_code=404,
+            detail="Doctor not found"
+        )
+
+    # Sunday is a non-working day
+    if appointment_day.weekday() == 6:
+        return {
+            "doctor_id": doctor.id,
+            "doctor_name": doctor.name,
+            "appointment_day": appointment_day,
+            "slots": [],
+            "message": "Appointments are not available on Sundays."
+        }
+
+    # Doctor's general availability
+    if not doctor.available:
+        return {
+            "doctor_id": doctor.id,
+            "doctor_name": doctor.name,
+            "appointment_day": appointment_day,
+            "slots": [],
+            "message": "Doctor is currently unavailable."
+        }
+
+    # Generate all 18 slots
+    daily_slots = generate_daily_slots(appointment_day)
+
+    day_start = datetime.combine(
+        appointment_day,
+        WORKING_START
+    )
+
+    day_end = datetime.combine(
+        appointment_day,
+        WORKING_END
+    )
+
+    # Retrieve existing active appointments
+    existing_appointments = db.query(
+        models.Appointment
+    ).filter(
+        models.Appointment.doctor_id == doctor_id,
+        models.Appointment.appointment_date >= day_start,
+        models.Appointment.appointment_date < day_end,
+        models.Appointment.status.in_(
+            ACTIVE_APPOINTMENT_STATUSES
+        )
+    ).all()
+
+    booked_times = {
+        appointment.appointment_date
+        for appointment in existing_appointments
+    }
+
+    # Prepare slot availability
+    result = []
+
+    current_time = datetime.now(
+        HOSPITAL_TIMEZONE
+    ).replace(tzinfo=None)
+
+    for slot in daily_slots:
+
+        slot_start = slot["start"]
+        slot_end = slot["end"]
+
+        is_available = (
+            slot_start not in booked_times
+            and slot_start > current_time
+        )
+
+        result.append({
+            "start_time": slot_start,
+            "end_time": slot_end,
+            "available": is_available,
+            "status": (
+                "available" if is_available else "booked"
+            )
+        })
+
+    return {
+        "doctor_id": doctor.id,
+        "doctor_name": doctor.name,
+        "appointment_day": appointment_day,
+        "total_slots": len(result),
+        "available_slots": sum(
+            1 for slot in result if slot["available"]
+        ),
+        "slots": result
+    }
 # =================================
 # APPOINTMENT CRUD APIs
 # =================================
 
+# 1. Create Appointment
 @app.post("/appointments/", response_model=AppointmentResponse)
 def create_appointment(
     appointment: AppointmentCreate,
     db: Session = Depends(get_db)
 ):
+
+    # Check patient
     patient = db.query(models.Patient).filter(
         models.Patient.id == appointment.patient_id
     ).first()
@@ -352,6 +594,7 @@ def create_appointment(
             detail="Patient not found"
         )
 
+    # Check doctor
     doctor = db.query(models.Doctor).filter(
         models.Doctor.id == appointment.doctor_id
     ).first()
@@ -368,22 +611,33 @@ def create_appointment(
             detail="Doctor is currently unavailable"
         )
 
-    existing_appointment = db.query(models.Appointment).filter(
+    # Validate requested appointment slot
+    appointment_date = validate_appointment_slot(
+        appointment.appointment_date
+    )
+
+    # Check whether slot is already booked
+    existing_appointment = db.query(
+        models.Appointment
+    ).filter(
         models.Appointment.doctor_id == appointment.doctor_id,
-        models.Appointment.appointment_date == appointment.appointment_date,
-        models.Appointment.status.in_(["pending", "confirmed"])
+        models.Appointment.appointment_date == appointment_date,
+        models.Appointment.status.in_(
+            ACTIVE_APPOINTMENT_STATUSES
+        )
     ).first()
 
     if existing_appointment:
         raise HTTPException(
             status_code=400,
-            detail="This doctor already has an appointment at this time"
+            detail="This appointment slot is already booked."
         )
 
+    # Create appointment
     new_appointment = models.Appointment(
         patient_id=appointment.patient_id,
         doctor_id=appointment.doctor_id,
-        appointment_date=appointment.appointment_date,
+        appointment_date=appointment_date,
         status="pending"
     )
 
@@ -394,11 +648,13 @@ def create_appointment(
     return new_appointment
 
 
+# 2. Get All Appointments
 @app.get("/appointments/", response_model=list[AppointmentResponse])
 def get_appointments(db: Session = Depends(get_db)):
     return db.query(models.Appointment).all()
 
 
+# 3. Get Appointment By ID
 @app.get(
     "/appointments/{appointment_id}",
     response_model=AppointmentResponse
@@ -420,27 +676,29 @@ def get_appointment(
     return appointment
 
 
-@app.put(
-    "/appointments/{appointment_id}",
-    response_model=AppointmentResponse
-)
+# 4. Update Appointment
+@app.put("/appointments/{appointment_id}", response_model=AppointmentResponse)
 def update_appointment(
     appointment_id: int,
-    appointment_data: AppointmentUpdate,
+    appointment: AppointmentUpdate,
     db: Session = Depends(get_db)
 ):
-    appointment = db.query(models.Appointment).filter(
+    # Check whether appointment exists
+    existing_appointment = db.query(
+        models.Appointment
+    ).filter(
         models.Appointment.id == appointment_id
     ).first()
 
-    if not appointment:
+    if not existing_appointment:
         raise HTTPException(
             status_code=404,
             detail="Appointment not found"
         )
 
+    # Check patient
     patient = db.query(models.Patient).filter(
-        models.Patient.id == appointment_data.patient_id
+        models.Patient.id == appointment.patient_id
     ).first()
 
     if not patient:
@@ -449,8 +707,9 @@ def update_appointment(
             detail="Patient not found"
         )
 
+    # Check doctor
     doctor = db.query(models.Doctor).filter(
-        models.Doctor.id == appointment_data.doctor_id
+        models.Doctor.id == appointment.doctor_id
     ).first()
 
     if not doctor:
@@ -465,30 +724,44 @@ def update_appointment(
             detail="Doctor is currently unavailable"
         )
 
-    existing_appointment = db.query(models.Appointment).filter(
-        models.Appointment.doctor_id == appointment_data.doctor_id,
-        models.Appointment.appointment_date == appointment_data.appointment_date,
-        models.Appointment.status.in_(["pending", "confirmed"]),
+    # Validate the new appointment date and time
+    appointment_date = validate_appointment_slot(
+        appointment.appointment_date
+    )
+
+    # Check whether another active appointment
+    # already occupies this slot.
+    # Exclude the appointment currently being rescheduled.
+    conflicting_appointment = db.query(
+        models.Appointment
+    ).filter(
+        models.Appointment.doctor_id == appointment.doctor_id,
+        models.Appointment.appointment_date == appointment_date,
+        models.Appointment.status.in_(
+            ACTIVE_APPOINTMENT_STATUSES
+        ),
         models.Appointment.id != appointment_id
     ).first()
 
-    if existing_appointment:
+    if conflicting_appointment:
         raise HTTPException(
             status_code=400,
-            detail="This doctor already has an appointment at this time"
+            detail="This appointment slot is already booked."
         )
 
-    appointment.patient_id = appointment_data.patient_id
-    appointment.doctor_id = appointment_data.doctor_id
-    appointment.appointment_date = appointment_data.appointment_date
-    appointment.status = appointment_data.status
+    # Update appointment
+    existing_appointment.patient_id = appointment.patient_id
+    existing_appointment.doctor_id = appointment.doctor_id
+    existing_appointment.appointment_date = appointment_date
+    existing_appointment.status = appointment.status
 
     db.commit()
-    db.refresh(appointment)
+    db.refresh(existing_appointment)
 
-    return appointment
+    return existing_appointment
 
 
+# 5. Delete Appointment
 @app.delete("/appointments/{appointment_id}")
 def delete_appointment(
     appointment_id: int,
@@ -511,68 +784,15 @@ def delete_appointment(
 
 
 # =================================
-# STAFF ESCALATION
+# STAFF REQUEST CRUD APIs
 # =================================
 
-# AUTOMATIC DEPARTMENT ROUTING
-
-def assign_department(query: str):
-    query_text = query.lower()
-
-    routing_rules = {
-        "Reception": [
-            "appointment", "booking", "reschedule",
-            "cancel appointment", "doctor availability",
-            "appointment time"
-        ],
-
-        "Billing": [
-            "bill", "billing", "payment", "refund",
-            "invoice", "charge", "fee"
-        ],
-
-        "Medical Records": [
-            "medical report", "test report",
-            "lab report", "medical records",
-            "prescription copy"
-        ],
-
-        "Medical Staff": [
-            "medical advice", "symptoms",
-            "medicine", "medication", "treatment",
-            "side effects", "health problem"
-        ],
-
-        "Administration": [
-            "update details", "change phone",
-            "change email", "correct name",
-            "patient information", "personal details"
-        ]
-    }
-
-    for department, keywords in routing_rules.items():
-        if any(keyword in query_text for keyword in keywords):
-            return department
-
-    return "General Support"
-
-
-# 1. CREATE STAFF REQUEST
-
-@app.post(
-    "/staff-requests/",
-    response_model=StaffRequestResponse
-)
+# 1. Create Staff Request
+@app.post("/staff-requests/", response_model=StaffRequestResponse)
 def create_staff_request(
     request: StaffRequestCreate,
     db: Session = Depends(get_db)
 ):
-    if not request.query.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Query cannot be empty"
-        )
-
     if request.patient_id is not None:
         patient = db.query(models.Patient).filter(
             models.Patient.id == request.patient_id
@@ -584,12 +804,9 @@ def create_staff_request(
                 detail="Patient not found"
             )
 
-    department = assign_department(request.query)
-
     new_request = models.StaffRequest(
         patient_id=request.patient_id,
-        query=request.query.strip(),
-        department=department,
+        query=request.query,
         status="pending"
     )
 
@@ -600,20 +817,16 @@ def create_staff_request(
     return new_request
 
 
-# 2. GET ALL STAFF REQUESTS
-
+# 2. Get All Staff Requests
 @app.get(
     "/staff-requests/",
     response_model=list[StaffRequestResponse]
 )
 def get_staff_requests(db: Session = Depends(get_db)):
-    return db.query(models.StaffRequest).order_by(
-        models.StaffRequest.created_at.desc()
-    ).all()
+    return db.query(models.StaffRequest).all()
 
 
-# 3. GET INDIVIDUAL STAFF REQUEST
-
+# 3. Get Staff Request By ID
 @app.get(
     "/staff-requests/{request_id}",
     response_model=StaffRequestResponse
@@ -635,36 +848,7 @@ def get_staff_request(
     return request
 
 
-# 4. GET PENDING REQUESTS
-
-@app.get(
-    "/staff-requests/status/pending",
-    response_model=list[StaffRequestResponse]
-)
-def get_pending_requests(db: Session = Depends(get_db)):
-    return db.query(models.StaffRequest).filter(
-        models.StaffRequest.status == "pending"
-    ).order_by(
-        models.StaffRequest.created_at.desc()
-    ).all()
-
-
-# 5. GET RESOLVED REQUESTS
-
-@app.get(
-    "/staff-requests/status/resolved",
-    response_model=list[StaffRequestResponse]
-)
-def get_resolved_requests(db: Session = Depends(get_db)):
-    return db.query(models.StaffRequest).filter(
-        models.StaffRequest.status == "resolved"
-    ).order_by(
-        models.StaffRequest.created_at.desc()
-    ).all()
-
-
-# 6. UPDATE STAFF REQUEST
-
+# 4. Update Staff Request
 @app.put(
     "/staff-requests/{request_id}",
     response_model=StaffRequestResponse
@@ -695,35 +879,9 @@ def update_staff_request(
                 detail="Patient not found"
             )
 
-        request.patient_id = request_data.patient_id
-
-    if request_data.query is not None:
-        if not request_data.query.strip():
-            raise HTTPException(
-                status_code=400,
-                detail="Query cannot be empty"
-            )
-
-        request.query = request_data.query.strip()
-        request.department = assign_department(request.query)
-
-    if request_data.status is not None:
-        if request_data.status not in ["pending", "resolved"]:
-            raise HTTPException(
-                status_code=400,
-                detail="Status must be pending or resolved"
-            )
-
-        request.status = request_data.status
-
-    if request_data.resolution_note is not None:
-        if request.status != "resolved":
-            raise HTTPException(
-                status_code=400,
-                detail="Resolve the request before adding a resolution note"
-            )
-
-        request.resolution_note = request_data.resolution_note
+    request.patient_id = request_data.patient_id
+    request.query = request_data.query
+    request.status = request_data.status
 
     db.commit()
     db.refresh(request)
@@ -731,50 +889,7 @@ def update_staff_request(
     return request
 
 
-# 7. RESOLVE STAFF REQUEST
-
-@app.patch(
-    "/staff-requests/{request_id}/resolve",
-    response_model=StaffRequestResponse
-)
-def resolve_staff_request(
-    request_id: int,
-    resolution_note: str,
-    db: Session = Depends(get_db)
-):
-    request = db.query(models.StaffRequest).filter(
-        models.StaffRequest.id == request_id
-    ).first()
-
-    if not request:
-        raise HTTPException(
-            status_code=404,
-            detail="Staff request not found"
-        )
-
-    if request.status == "resolved":
-        raise HTTPException(
-            status_code=400,
-            detail="Request is already resolved"
-        )
-
-    if not resolution_note.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Resolution note cannot be empty"
-        )
-
-    request.status = "resolved"
-    request.resolution_note = resolution_note.strip()
-
-    db.commit()
-    db.refresh(request)
-
-    return request
-
-
-# 8. DELETE STAFF REQUEST
-
+# 5. Delete Staff Request
 @app.delete("/staff-requests/{request_id}")
 def delete_staff_request(
     request_id: int,
@@ -800,6 +915,7 @@ def delete_staff_request(
 # HEALTHCARE SERVICE CRUD APIs
 # =================================
 
+# 1. Create Healthcare Service
 @app.post("/services/", response_model=HealthcareServiceResponse)
 def create_healthcare_service(
     service: HealthcareServiceCreate,
@@ -819,11 +935,13 @@ def create_healthcare_service(
     return new_service
 
 
+# 2. Get All Healthcare Services
 @app.get("/services/", response_model=list[HealthcareServiceResponse])
 def get_healthcare_services(db: Session = Depends(get_db)):
     return db.query(models.HealthcareService).all()
 
 
+# 3. Get Healthcare Service By ID
 @app.get("/services/{service_id}", response_model=HealthcareServiceResponse)
 def get_healthcare_service(
     service_id: int,
@@ -842,6 +960,7 @@ def get_healthcare_service(
     return service
 
 
+# 4. Update Healthcare Service
 @app.put("/services/{service_id}", response_model=HealthcareServiceResponse)
 def update_healthcare_service(
     service_id: int,
@@ -869,6 +988,7 @@ def update_healthcare_service(
     return service
 
 
+# 5. Delete Healthcare Service
 @app.delete("/services/{service_id}")
 def delete_healthcare_service(
     service_id: int,
@@ -888,3 +1008,2456 @@ def delete_healthcare_service(
     db.commit()
 
     return {"message": "Healthcare service deleted successfully"}
+
+
+# =================================
+# AI DOCTOR AVAILABILITY HELPERS
+# =================================
+
+def extract_requested_date(message: str):
+    """
+    Extract supported dates from natural language.
+
+    Supported:
+    - today
+    - tomorrow
+    - day after tomorrow
+    - YYYY-MM-DD
+    - DD/MM/YYYY
+    - DD-MM-YYYY
+    - 20 December 2026
+    - December 20, 2026
+    """
+
+    message_lower = message.lower()
+
+    today = datetime.now(HOSPITAL_TIMEZONE).date()
+
+    if re.search(r"\bday after tomorrow\b", message_lower):
+        return today + timedelta(days=2)
+
+    if re.search(r"\btomorrow\b", message_lower):
+        return today + timedelta(days=1)
+
+    if re.search(r"\btoday\b", message_lower):
+        return today
+
+    # YYYY-MM-DD
+    iso_match = re.search(
+        r"\b(\d{4})-(\d{2})-(\d{2})\b",
+        message
+    )
+
+    if iso_match:
+        try:
+            return date(
+                int(iso_match.group(1)),
+                int(iso_match.group(2)),
+                int(iso_match.group(3))
+            )
+        except ValueError:
+            return None
+
+    # DD/MM/YYYY or DD-MM-YYYY
+    indian_match = re.search(
+        r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b",
+        message
+    )
+
+    if indian_match:
+        try:
+            return date(
+                int(indian_match.group(3)),
+                int(indian_match.group(2)),
+                int(indian_match.group(1))
+            )
+        except ValueError:
+            return None
+
+    # Written dates
+    date_formats = [
+        "%d %B %Y",
+        "%d %b %Y",
+        "%B %d, %Y",
+        "%b %d, %Y",
+        "%d %B",
+        "%d %b",
+    ]
+
+    for date_format in date_formats:
+
+        for match in re.finditer(
+            r"\b(?:\d{1,2}\s+[A-Za-z]+\s+\d{4}|"
+            r"[A-Za-z]+\s+\d{1,2},?\s+\d{4}|"
+            r"\d{1,2}\s+[A-Za-z]+)\b",
+            message
+        ):
+
+            try:
+                parsed = datetime.strptime(
+                    match.group(0),
+                    date_format
+                )
+
+                year = (
+                    parsed.year
+                    if "%Y" in date_format
+                    else today.year
+                )
+
+                return date(year, parsed.month, parsed.day)
+
+            except ValueError:
+                continue
+
+    return None
+
+
+def normalize_doctor_name(value: str):
+    """
+    Normalize names to make doctor matching easier.
+    """
+
+    value = value.lower()
+
+    value = re.sub(
+        r"\bdr\b",
+        "",
+        value
+    )
+
+    value = re.sub(
+        r"[^a-z0-9\s]",
+        " ",
+        value
+    )
+
+    return " ".join(value.split())
+
+
+def find_matching_doctors(message: str, doctors: list):
+    """
+    Find doctors using their names or specializations.
+    """
+
+    normalized_message = normalize_doctor_name(message)
+
+    matched_doctors = []
+
+    # First try exact doctor-name matching.
+    for doctor in doctors:
+
+        doctor_name = normalize_doctor_name(
+            doctor.name
+        )
+
+        if doctor_name and doctor_name in normalized_message:
+            matched_doctors.append(doctor)
+
+    if matched_doctors:
+        return matched_doctors
+
+    # If no doctor name matches, try specialization.
+    for doctor in doctors:
+
+        specialization = normalize_doctor_name(
+            doctor.specialization
+        )
+
+        if (
+            specialization
+            and specialization in normalized_message
+        ):
+            matched_doctors.append(doctor)
+
+    return matched_doctors
+
+
+# =================================
+# RETRIEVE REAL DOCTOR SLOTS
+# =================================
+
+def retrieve_doctor_slots(
+    doctor,
+    appointment_day: date,
+    db: Session
+):
+    """
+    Retrieve actual doctor availability from PostgreSQL.
+
+    Uses 30-minute appointment durations and checks
+    overlapping appointments.
+    """
+
+    if not doctor.available:
+
+        return {
+            "doctor_id": doctor.id,
+            "doctor_name": doctor.name,
+            "date": appointment_day.isoformat(),
+            "doctor_available": False,
+            "available_slots": [],
+            "message": "Doctor is currently unavailable."
+        }
+
+    if appointment_day.weekday() == 6:
+
+        return {
+            "doctor_id": doctor.id,
+            "doctor_name": doctor.name,
+            "date": appointment_day.isoformat(),
+            "doctor_available": True,
+            "available_slots": [],
+            "message": "Appointments are not available on Sundays."
+        }
+
+    daily_slots = generate_daily_slots(appointment_day)
+
+    day_start = datetime.combine(
+        appointment_day,
+        WORKING_START
+    )
+
+    day_end = datetime.combine(
+        appointment_day,
+        WORKING_END
+    )
+
+    # Include appointments that started shortly before
+    # working hours but may overlap the first slot.
+    search_start = day_start - timedelta(
+        minutes=SLOT_DURATION_MINUTES
+    )
+
+    existing_appointments = db.query(
+        models.Appointment
+    ).filter(
+        models.Appointment.doctor_id == doctor.id,
+        models.Appointment.appointment_date >= search_start,
+        models.Appointment.appointment_date < day_end,
+        models.Appointment.status.in_(
+            ACTIVE_APPOINTMENT_STATUSES
+        )
+    ).all()
+
+    current_time = datetime.now(
+        HOSPITAL_TIMEZONE
+    ).replace(tzinfo=None)
+
+    available_slots = []
+    booked_slots = []
+
+    for slot in daily_slots:
+
+        slot_start = slot["start"]
+        slot_end = slot["end"]
+
+        is_booked = False
+
+        for appointment in existing_appointments:
+
+            existing_start = normalize_appointment_datetime(
+                appointment.appointment_date
+            )
+
+            existing_end = existing_start + timedelta(
+                minutes=SLOT_DURATION_MINUTES
+            )
+
+            # Check interval overlap.
+            if (
+                existing_start < slot_end
+                and existing_end > slot_start
+            ):
+                is_booked = True
+                break
+
+        is_future = slot_start > current_time
+
+        slot_information = {
+            "start_time": slot_start.strftime("%I:%M %p"),
+            "end_time": slot_end.strftime("%I:%M %p"),
+        }
+
+        if not is_booked and is_future:
+
+            available_slots.append(slot_information)
+
+        else:
+
+            booked_slots.append({
+                **slot_information,
+                "status": (
+                    "booked" if is_booked else "past"
+                )
+            })
+
+    return {
+        "doctor_id": doctor.id,
+        "doctor_name": doctor.name,
+        "specialization": doctor.specialization,
+        "date": appointment_day.isoformat(),
+        "doctor_available": True,
+        "total_slots": len(daily_slots),
+        "available_slots": available_slots,
+        "booked_slots": booked_slots,
+        "available_slot_count": len(available_slots),
+        "message": (
+            "Availability retrieved from hospital appointment records."
+        )
+    }
+
+def is_booking_request(message: str) -> bool:
+    """
+    Detect whether the patient wants to book an appointment.
+    """
+    booking_patterns = [
+        r"\bbook\b",
+        r"\bbooking\b",
+        r"\bschedule an appointment\b",
+        r"\bmake an appointment\b",
+        r"\bwant an appointment\b",
+        r"\bneed an appointment\b",
+        r"\bappointment with\b",
+    ]
+
+    message_lower = message.lower()
+
+    return any(
+        re.search(pattern, message_lower)
+        for pattern in booking_patterns
+    )
+
+
+def get_active_chat_session(db: Session, session_id: str):
+    """
+    Retrieve the patient session and check whether it has expired.
+    """
+    if not session_id:
+        return None
+
+    chat_session = (
+        db.query(models.AIChatSession)
+        .filter(
+            models.AIChatSession.session_id == session_id
+        )
+        .first()
+    )
+
+    if not chat_session:
+        return None
+
+    now = datetime.now(HOSPITAL_TIMEZONE)
+    expiry = chat_session.expires_at
+
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=HOSPITAL_TIMEZONE)
+
+    if expiry <= now:
+        return None
+
+    return chat_session
+
+
+def get_collecting_booking(db: Session, session_id: str):
+    """
+    Retrieve an incomplete booking request for this chat session.
+    """
+    if not session_id:
+        return None
+
+    now = datetime.now(HOSPITAL_TIMEZONE)
+
+    return (
+        db.query(models.PendingAIAction)
+        .filter(
+            models.PendingAIAction.session_id == session_id,
+            models.PendingAIAction.action_type == "booking",
+            models.PendingAIAction.status == "collecting",
+            models.PendingAIAction.expires_at > now
+        )
+        .order_by(models.PendingAIAction.created_at.desc())
+        .first()
+    )
+# =================================
+# AI APPOINTMENT CANCELLATION HELPERS
+# =================================
+
+def is_cancellation_request(message: str) -> bool:
+    """
+    Detect whether the patient wants to cancel an appointment.
+    """
+
+    cancellation_patterns = [
+        r"\bcancel\b",
+        r"\bcancellation\b",
+        r"\bcancel my appointment\b",
+        r"\bcancel the appointment\b",
+        r"\bi don't want the appointment\b",
+        r"\bi do not want the appointment\b"
+    ]
+
+    message_lower = message.lower()
+
+    return any(
+        re.search(pattern, message_lower)
+        for pattern in cancellation_patterns
+    )
+
+
+def get_patient_active_appointments(
+    db: Session,
+    patient_id: int
+):
+    """
+    Retrieve only this patient's active appointments.
+    """
+
+    return (
+        db.query(models.Appointment)
+        .filter(
+            models.Appointment.patient_id == patient_id,
+            models.Appointment.status.in_(
+                ACTIVE_APPOINTMENT_STATUSES
+            )
+        )
+        .order_by(
+            models.Appointment.appointment_date.asc()
+        )
+        .all()
+    )
+def get_collecting_cancellation(
+    db: Session,
+    session_id: str
+):
+    """
+    Retrieve an appointment cancellation request awaiting selection.
+    """
+
+    now = datetime.now(HOSPITAL_TIMEZONE)
+
+    return (
+        db.query(models.PendingAIAction)
+        .filter(
+            models.PendingAIAction.session_id == session_id,
+            models.PendingAIAction.action_type == "cancellation",
+            models.PendingAIAction.status == "collecting",
+            models.PendingAIAction.expires_at > now
+        )
+        .order_by(
+            models.PendingAIAction.created_at.desc()
+        )
+        .first()
+    )
+
+def format_patient_appointments(
+    db: Session,
+    appointments
+):
+    """
+    Format appointments for the AI cancellation response.
+    """
+
+    appointment_list = []
+
+    for appointment in appointments:
+
+        doctor = db.query(models.Doctor).filter(
+            models.Doctor.id == appointment.doctor_id
+        ).first()
+
+        appointment_list.append({
+            "appointment_id": appointment.id,
+            "doctor_name": (
+                doctor.name if doctor else "Unknown doctor"
+            ),
+            "appointment_date": (
+                appointment.appointment_date.isoformat()
+            ),
+            "status": appointment.status
+        })
+
+    return appointment_list
+
+def find_booking_doctor(db: Session, doctor_name: str):
+    """
+    Match the extracted doctor name with a registered doctor.
+    """
+    if not doctor_name:
+        return None
+
+    doctors = db.query(models.Doctor).all()
+
+    requested_name = normalize_doctor_name(doctor_name)
+
+    matches = []
+
+    for doctor in doctors:
+        registered_name = normalize_doctor_name(doctor.name)
+
+        if (
+            requested_name == registered_name
+            or requested_name in registered_name
+            or registered_name in requested_name
+        ):
+            matches.append(doctor)
+
+    if len(matches) == 1:
+        return matches[0]
+
+    return None
+
+
+def is_booking_slot_available(
+    db: Session,
+    doctor_id: int,
+    appointment_datetime: datetime,
+    exclude_action_id=None,
+    exclude_appointment_id=None
+):
+    """
+    Check overlapping active appointments,
+    pending AI bookings and pending AI rescheduling requests.
+    """
+
+    requested_start = normalize_appointment_datetime(
+        appointment_datetime
+    )
+
+    requested_end = requested_start + timedelta(
+        minutes=SLOT_DURATION_MINUTES
+    )
+
+    # =================================
+    # 1. CHECK EXISTING APPOINTMENTS
+    # =================================
+
+    appointment_query = (
+        db.query(models.Appointment)
+        .filter(
+            models.Appointment.doctor_id == doctor_id,
+            models.Appointment.status.in_(
+                ACTIVE_APPOINTMENT_STATUSES
+            ),
+            models.Appointment.appointment_date < requested_end,
+            models.Appointment.appointment_date
+            > requested_start - timedelta(
+                minutes=SLOT_DURATION_MINUTES
+            )
+        )
+    )
+
+    if exclude_appointment_id is not None:
+
+        appointment_query = appointment_query.filter(
+            models.Appointment.id != exclude_appointment_id
+        )
+
+    appointments = appointment_query.all()
+
+    for appointment in appointments:
+
+        existing_start = normalize_appointment_datetime(
+            appointment.appointment_date
+        )
+
+        existing_end = existing_start + timedelta(
+            minutes=SLOT_DURATION_MINUTES
+        )
+
+        if (
+            existing_start < requested_end
+            and existing_end > requested_start
+        ):
+            return False
+
+    # =================================
+    # 2. CHECK PENDING AI ACTIONS
+    # =================================
+
+    now = datetime.now(HOSPITAL_TIMEZONE)
+
+    pending_actions = (
+        db.query(models.PendingAIAction)
+        .filter(
+            models.PendingAIAction.action_type.in_([
+                "booking",
+                "rescheduling"
+            ]),
+            models.PendingAIAction.status == "pending"
+        )
+        .all()
+    )
+
+    for action in pending_actions:
+
+        # Ignore the current action.
+        if (
+            exclude_action_id is not None
+            and action.id == exclude_action_id
+        ):
+            continue
+
+        expiry = action.expires_at
+
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(
+                tzinfo=HOSPITAL_TIMEZONE
+            )
+
+        if expiry <= now:
+            continue
+
+        action_data = action.action_data or {}
+
+        if action_data.get("doctor_id") != doctor_id:
+            continue
+
+        # Booking uses appointment_datetime.
+        # Rescheduling uses new_appointment_datetime.
+        stored_datetime = (
+            action_data.get("appointment_datetime")
+            if action.action_type == "booking"
+            else action_data.get("new_appointment_datetime")
+        )
+
+        if not stored_datetime:
+            continue
+
+        try:
+
+            existing_start = datetime.fromisoformat(
+                stored_datetime
+            )
+
+            existing_start = normalize_appointment_datetime(
+                existing_start
+            )
+
+        except (ValueError, TypeError):
+            continue
+
+        existing_end = existing_start + timedelta(
+            minutes=SLOT_DURATION_MINUTES
+        )
+
+        if (
+            existing_start < requested_end
+            and existing_end > requested_start
+        ):
+            return False
+
+    return True
+
+
+# =================================
+# AI APPOINTMENT BOOKING HELPERS
+# =================================
+
+def get_booking_prompt(action_data):
+    """
+    Return the missing appointment details.
+    """
+
+    missing = []
+
+    if not action_data.get("doctor_name"):
+        missing.append("doctor's name")
+
+    if not action_data.get("appointment_date"):
+        missing.append("appointment date")
+
+    if not action_data.get("appointment_time"):
+        missing.append("appointment time")
+
+    if missing:
+        return (
+            "I'd be happy to help book your appointment. "
+            "Please provide your " + ", ".join(missing) + "."
+        )
+
+    return None
+
+
+def get_booking_datetime(action_data):
+    """
+    Convert stored date and time into a datetime.
+    """
+
+    appointment_day = date.fromisoformat(
+        action_data["appointment_date"]
+    )
+
+    appointment_time = time.fromisoformat(
+        action_data["appointment_time"]
+    )
+
+    return datetime.combine(
+        appointment_day,
+        appointment_time
+    )
+
+# =================================
+# AI APPOINTMENT RESCHEDULING HELPERS
+# =================================
+
+def is_rescheduling_request(message: str) -> bool:
+    """
+    Detect requests to change an existing appointment.
+    """
+    return bool(
+        re.search(
+            r"\b(reschedule|rescheduling|postpone|postponing|"
+            r"move my appointment|change my appointment|"
+            r"change the appointment|shift my appointment)\b",
+            message.lower()
+        )
+    )
+
+
+def get_collecting_rescheduling(
+    db: Session,
+    session_id: str
+):
+    """
+    Retrieve an unfinished rescheduling request
+    belonging to the current chat session.
+    """
+    now = datetime.now(HOSPITAL_TIMEZONE)
+
+    actions = db.query(
+        models.PendingAIAction
+    ).filter(
+        models.PendingAIAction.session_id == session_id,
+        models.PendingAIAction.action_type == "rescheduling",
+        models.PendingAIAction.status == "collecting"
+    ).order_by(
+        models.PendingAIAction.created_at.desc()
+    ).all()
+
+    for action in actions:
+
+        expiry = action.expires_at
+
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(
+                tzinfo=HOSPITAL_TIMEZONE
+            )
+
+        if expiry > now:
+            return action
+
+        action.status = "expired"
+
+    db.commit()
+
+    return None
+
+
+def get_patient_upcoming_appointments(
+    db: Session,
+    patient_id: int
+):
+    """
+    Retrieve only upcoming active appointments
+    belonging to the identified patient.
+    """
+    appointments = get_patient_active_appointments(
+        db,
+        patient_id
+    )
+
+    now = datetime.now(
+        HOSPITAL_TIMEZONE
+    ).replace(tzinfo=None)
+
+    upcoming_appointments = []
+
+    for appointment in appointments:
+
+        appointment_datetime = normalize_appointment_datetime(
+            appointment.appointment_date
+        )
+
+        if appointment_datetime > now:
+            upcoming_appointments.append(appointment)
+
+    return upcoming_appointments
+
+
+# =================================
+# AI CHAT API
+# =================================
+
+@app.post("/ai/chat")
+async def ai_chat(
+    request: AIChatRequest,
+    db: Session = Depends(get_db)
+):
+
+    try:
+
+        message = request.message.strip()
+
+        if not message:
+            raise HTTPException(
+                status_code=400,
+                detail="Message cannot be empty."
+            )
+
+        session_id = request.session_id
+
+        # =================================
+        # 1. CHECK EXISTING BOOKING SESSION
+        # =================================
+
+        chat_session = None
+        collecting_action = None
+        collecting_cancellation = None
+        collecting_rescheduling = None
+
+        if session_id:
+
+            chat_session = get_active_chat_session(
+                db,
+                session_id
+            )
+
+            if chat_session:
+
+                collecting_action = get_collecting_booking(
+                    db,
+                    session_id
+                )
+
+                collecting_cancellation = get_collecting_cancellation(
+                    db,
+                    session_id
+                )
+                collecting_rescheduling = get_collecting_rescheduling(
+    db,
+    session_id
+)
+                
+        # =================================
+        # AI APPOINTMENT RESCHEDULING
+        # =================================
+
+        rescheduling_requested = is_rescheduling_request(message)
+
+        rescheduling_in_progress = (
+            collecting_rescheduling is not None
+        )
+
+        if (
+            rescheduling_requested
+            or rescheduling_in_progress
+        ):
+
+            # Patient identification is required.
+            if not chat_session:
+
+                return {
+                    "reply": (
+                        "Before I can help reschedule an appointment, "
+                        "please identify yourself using your "
+                        "registered patient ID and email."
+                    ),
+                    "requires_identification": True
+                }
+
+            # Retrieve upcoming active appointments.
+            appointments = get_patient_upcoming_appointments(
+                db,
+                chat_session.patient_id
+            )
+
+            if not appointments:
+
+                return {
+                    "reply": (
+                        "You don't have any upcoming active "
+                        "appointments to reschedule."
+                    ),
+                    "rescheduling_status": "no_upcoming_appointments"
+                }
+
+            # ---------------------------------
+            # CREATE OR RETRIEVE RESCHEDULING ACTION
+            # ---------------------------------
+
+            if collecting_rescheduling:
+
+                action = collecting_rescheduling
+                action_data = dict(action.action_data or {})
+
+            else:
+
+                action_data = {}
+
+                action = models.PendingAIAction(
+                    session_id=session_id,
+                    patient_id=chat_session.patient_id,
+                    action_type="rescheduling",
+                    action_data={},
+                    status="collecting",
+                    expires_at=(
+                        datetime.now(HOSPITAL_TIMEZONE)
+                        + timedelta(minutes=15)
+                    )
+                )
+
+                db.add(action)
+                db.flush()
+
+            # ---------------------------------
+            # SELECT ORIGINAL APPOINTMENT
+            # ---------------------------------
+
+            selected_appointment = None
+
+            if action_data.get("appointment_id"):
+
+                selected_appointment = next(
+                    (
+                        appointment
+                        for appointment in appointments
+                        if appointment.id == action_data["appointment_id"]
+                    ),
+                    None
+                )
+
+                if not selected_appointment:
+
+                    action.status = "expired"
+                    db.commit()
+
+                    return {
+                        "reply": (
+                            "The appointment selected earlier is no "
+                            "longer available for rescheduling. "
+                            "Please start again."
+                        ),
+                        "rescheduling_status": "appointment_not_found"
+                    }
+
+            elif len(appointments) == 1:
+
+                selected_appointment = appointments[0]
+
+            else:
+
+                selection = message.strip()
+
+                if selection.isdigit():
+
+                    selected_id = int(selection)
+
+                    selected_appointment = next(
+                        (
+                            appointment
+                            for appointment in appointments
+                            if appointment.id == selected_id
+                        ),
+                        None
+                    )
+
+                    if not selected_appointment:
+
+                        appointment_details = format_patient_appointments(
+                            db,
+                            appointments
+                        )
+
+                        appointment_text = "\n".join(
+                            [
+                                (
+                                    f"Appointment ID: {item['appointment_id']} | "
+                                    f"Doctor: {item['doctor_name']} | "
+                                    f"Date: {item['appointment_date']} | "
+                                    f"Status: {item['status']}"
+                                )
+                                for item in appointment_details
+                            ]
+                        )
+
+                        action_data["awaiting_appointment_selection"] = True
+                        action.action_data = action_data
+                        db.commit()
+
+                        return {
+                            "reply": (
+                                "That appointment ID is not in your "
+                                "upcoming appointments. Please select "
+                                "one of these IDs:\n\n"
+                                + appointment_text
+                            ),
+                            "rescheduling_status": "awaiting_selection",
+                            "action_id": action.id
+                        }
+
+                else:
+
+                    appointment_details = format_patient_appointments(
+                        db,
+                        appointments
+                    )
+
+                    appointment_text = "\n".join(
+                        [
+                            (
+                                f"Appointment ID: {item['appointment_id']} | "
+                                f"Doctor: {item['doctor_name']} | "
+                                f"Date: {item['appointment_date']} | "
+                                f"Status: {item['status']}"
+                            )
+                            for item in appointment_details
+                        ]
+                    )
+
+                    action_data["awaiting_appointment_selection"] = True
+                    action.action_data = action_data
+                    db.commit()
+
+                    return {
+                        "reply": (
+                            "I found multiple upcoming appointments. "
+                            "Please enter the appointment ID you want "
+                            "to reschedule:\n\n"
+                            + appointment_text
+                        ),
+                        "rescheduling_status": "awaiting_selection",
+                        "action_id": action.id
+                    }
+
+            # ---------------------------------
+            # SAVE ORIGINAL APPOINTMENT DETAILS
+            # ---------------------------------
+
+            if selected_appointment:
+
+                doctor = db.query(
+                    models.Doctor
+                ).filter(
+                    models.Doctor.id == selected_appointment.doctor_id
+                ).first()
+
+                if not doctor:
+
+                    raise HTTPException(
+                        status_code=404,
+                        detail="The appointment's doctor could not be found."
+                    )
+
+                if not doctor.available:
+
+                    return {
+                        "reply": (
+                            f"{doctor.name} is currently unavailable. "
+                            "Please contact hospital staff for assistance."
+                        ),
+                        "rescheduling_status": "doctor_unavailable"
+                    }
+
+                action_data["appointment_id"] = selected_appointment.id
+
+                action_data["original_doctor_id"] = (
+                    selected_appointment.doctor_id
+                )
+
+                action_data["original_appointment_date"] = (
+                    selected_appointment.appointment_date.isoformat()
+                )
+
+                action_data["doctor_id"] = doctor.id
+                action_data["doctor_name"] = doctor.name
+
+                action_data.pop(
+                    "awaiting_appointment_selection",
+                    None
+                )
+
+            action.action_data = action_data
+            db.commit()
+
+            # ---------------------------------
+            # COLLECT NEW DATE AND TIME USING GROQ
+            # ---------------------------------
+
+            current_date = datetime.now(
+                HOSPITAL_TIMEZONE
+            ).date().isoformat()
+
+            extracted = await extract_booking_details(
+                message=message,
+                current_date=current_date
+            )
+
+            if extracted.get("appointment_date"):
+                action_data["appointment_date"] = (
+                    extracted["appointment_date"]
+                )
+
+            if extracted.get("appointment_time"):
+                action_data["appointment_time"] = (
+                    extracted["appointment_time"]
+                )
+
+            action.action_data = action_data
+            db.commit()
+
+            # ---------------------------------
+            # ASK FOR MISSING DATE OR TIME
+            # ---------------------------------
+
+            if not action_data.get("appointment_date"):
+
+                return {
+                    "reply": (
+                        "Which date would you like to move your "
+                        "appointment to?"
+                    ),
+                    "rescheduling_status": "collecting",
+                    "action_id": action.id
+                }
+
+            if not action_data.get("appointment_time"):
+
+                return {
+                    "reply": (
+                        "What time would you prefer for your "
+                        "rescheduled appointment?"
+                    ),
+                    "rescheduling_status": "collecting",
+                    "action_id": action.id
+                }
+
+            # ---------------------------------
+            # VALIDATE NEW DATE AND TIME
+            # ---------------------------------
+
+            try:
+
+                new_appointment_datetime = get_booking_datetime(
+                    action_data
+                )
+
+                new_appointment_datetime = validate_appointment_slot(
+                    new_appointment_datetime
+                )
+
+            except (ValueError, TypeError):
+
+                return {
+                    "reply": (
+                        "I couldn't understand the new appointment "
+                        "date or time. Please provide them again."
+                    ),
+                    "rescheduling_status": "collecting",
+                    "action_id": action.id
+                }
+
+            except HTTPException as exc:
+
+                return {
+                    "reply": str(exc.detail),
+                    "rescheduling_status": "collecting",
+                    "action_id": action.id
+                }
+
+            # ---------------------------------
+            # CHECK DOCTOR AVAILABILITY
+            # EXCLUDE THE ORIGINAL APPOINTMENT
+            # ---------------------------------
+
+            doctor = db.query(
+                models.Doctor
+            ).filter(
+                models.Doctor.id == action_data["doctor_id"]
+            ).first()
+
+            if not doctor or not doctor.available:
+
+                return {
+                    "reply": (
+                        "The original doctor is currently unavailable. "
+                        "Please contact hospital staff."
+                    ),
+                    "rescheduling_status": "doctor_unavailable",
+                    "action_id": action.id
+                }
+
+            slot_available = is_booking_slot_available(
+                db=db,
+                doctor_id=doctor.id,
+                appointment_datetime=new_appointment_datetime,
+                exclude_action_id=action.id,
+                exclude_appointment_id=action_data["appointment_id"]
+            )
+
+            if not slot_available:
+
+                action.status = "collecting"
+                action_data.pop("appointment_datetime", None)
+                action.action_data = action_data
+                db.commit()
+
+                return {
+                    "reply": (
+                        f"Sorry, {doctor.name} already has an "
+                        "appointment during that time. "
+                        "Please provide another date or time."
+                    ),
+                    "rescheduling_status": "collecting",
+                    "action_id": action.id
+                }
+
+            # ---------------------------------
+            # SAVE RESCHEDULING CONFIRMATION
+            # ---------------------------------
+
+            action_data["new_appointment_datetime"] = (
+                new_appointment_datetime.isoformat()
+            )
+
+            action.action_data = action_data
+            action.status = "pending"
+
+            action.expires_at = (
+                datetime.now(HOSPITAL_TIMEZONE)
+                + timedelta(minutes=5)
+            )
+
+            db.commit()
+            db.refresh(action)
+
+            # ---------------------------------
+            # SHOW OLD AND NEW APPOINTMENT DETAILS
+            # ---------------------------------
+
+            patient = db.query(
+                models.Patient
+            ).filter(
+                models.Patient.id == chat_session.patient_id
+            ).first()
+
+            old_datetime = datetime.fromisoformat(
+                action_data["original_appointment_date"]
+            )
+
+            old_formatted = old_datetime.strftime(
+                "%d %B %Y at %I:%M %p"
+            )
+
+            new_formatted = new_appointment_datetime.strftime(
+                "%d %B %Y at %I:%M %p"
+            )
+
+            return {
+                "reply": (
+                    "Please review your appointment rescheduling request:\n\n"
+                    f"Patient: {patient.name}\n"
+                    f"Doctor: {doctor.name}\n"
+                    f"Current appointment: {old_formatted}\n"
+                    f"New appointment: {new_formatted}\n\n"
+                    "Would you like to confirm this change? "
+                    "Please use the Confirm Rescheduling option."
+                ),
+                "rescheduling_status": "awaiting_confirmation",
+                "action_id": action.id,
+                "appointment": {
+                    "id": selected_appointment.id,
+                    "patient_name": patient.name,
+                    "doctor_name": doctor.name,
+                    "old_appointment_datetime": (
+                        action_data["original_appointment_date"]
+                    ),
+                    "new_appointment_datetime": (
+                        new_appointment_datetime.isoformat()
+                    ),
+                    "status": selected_appointment.status
+                }
+            }
+
+
+                # =================================
+        # AI APPOINTMENT CANCELLATION
+        # =================================
+
+        cancellation_requested = is_cancellation_request(message)
+
+        cancellation_selection_in_progress = (
+            collecting_cancellation is not None
+        )
+
+        if (
+            cancellation_requested
+            or cancellation_selection_in_progress
+        ):
+
+            # Patient identification is required.
+            if not chat_session:
+
+                return {
+                    "reply": (
+                        "Before I can help cancel an appointment, "
+                        "please identify yourself using your "
+                        "registered patient ID and email."
+                    ),
+                    "requires_identification": True
+                }
+
+            # Retrieve only this patient's active appointments.
+            appointments = get_patient_active_appointments(
+                db,
+                chat_session.patient_id
+            )
+
+            if not appointments:
+
+                return {
+                    "reply": (
+                        "You don't have any active appointments "
+                        "to cancel."
+                    ),
+                    "cancellation_status": "no_active_appointments"
+                }
+
+            # ---------------------------------
+            # PATIENT SELECTS AN APPOINTMENT
+            # ---------------------------------
+
+            selected_appointment = None
+
+            if cancellation_selection_in_progress:
+
+                selection = message.strip()
+
+                if not selection.isdigit():
+
+                    appointment_details = (
+                        format_patient_appointments(
+                            db,
+                            appointments
+                        )
+                    )
+
+                    appointment_text = "\n".join(
+                        [
+                            (
+                                f"Appointment ID: {item['appointment_id']} | "
+                                f"Doctor: {item['doctor_name']} | "
+                                f"Date: {item['appointment_date']} | "
+                                f"Status: {item['status']}"
+                            )
+                            for item in appointment_details
+                        ]
+                    )
+
+                    return {
+                        "reply": (
+                            "Please enter the appointment ID "
+                            "you want to cancel:\n\n"
+                            + appointment_text
+                        ),
+                        "cancellation_status": "awaiting_selection"
+                    }
+
+                selected_id = int(selection)
+
+                selected_appointment = next(
+                    (
+                        appointment
+                        for appointment in appointments
+                        if appointment.id == selected_id
+                    ),
+                    None
+                )
+
+                if not selected_appointment:
+
+                    return {
+                        "reply": (
+                            "That appointment ID is not in your "
+                            "active appointments. Please enter "
+                            "one of the IDs shown in the list."
+                        ),
+                        "cancellation_status": "awaiting_selection"
+                    }
+
+                action = collecting_cancellation
+
+            # ---------------------------------
+            # FIRST CANCELLATION REQUEST
+            # ---------------------------------
+
+            else:
+
+                if len(appointments) > 1:
+
+                    appointment_details = (
+                        format_patient_appointments(
+                            db,
+                            appointments
+                        )
+                    )
+
+                    appointment_text = "\n".join(
+                        [
+                            (
+                                f"Appointment ID: {item['appointment_id']} | "
+                                f"Doctor: {item['doctor_name']} | "
+                                f"Date: {item['appointment_date']} | "
+                                f"Status: {item['status']}"
+                            )
+                            for item in appointment_details
+                        ]
+                    )
+
+                    action = models.PendingAIAction(
+                        session_id=session_id,
+                        patient_id=chat_session.patient_id,
+                        action_type="cancellation",
+                        action_data={},
+                        status="collecting",
+                        expires_at=(
+                            datetime.now(HOSPITAL_TIMEZONE)
+                            + timedelta(minutes=15)
+                        )
+                    )
+
+                    db.add(action)
+                    db.commit()
+
+                    return {
+                        "reply": (
+                            "I found multiple active appointments. "
+                            "Please enter the appointment ID you "
+                            "want to cancel:\n\n"
+                            + appointment_text
+                        ),
+                        "cancellation_status": "awaiting_selection"
+                    }
+
+                selected_appointment = appointments[0]
+
+                action = models.PendingAIAction(
+                    session_id=session_id,
+                    patient_id=chat_session.patient_id,
+                    action_type="cancellation",
+                    action_data={},
+                    status="pending",
+                    expires_at=(
+                        datetime.now(HOSPITAL_TIMEZONE)
+                        + timedelta(minutes=5)
+                    )
+                )
+
+                db.add(action)
+
+            # ---------------------------------
+            # PREPARE CANCELLATION CONFIRMATION
+            # ---------------------------------
+
+            doctor = db.query(
+                models.Doctor
+            ).filter(
+                models.Doctor.id == selected_appointment.doctor_id
+            ).first()
+
+            action.action_data = {
+                "appointment_id": selected_appointment.id,
+                "original_doctor_id": selected_appointment.doctor_id,
+                "original_appointment_date": (
+                    selected_appointment.appointment_date.isoformat()
+                )
+            }
+
+            action.status = "pending"
+
+            action.expires_at = (
+                datetime.now(HOSPITAL_TIMEZONE)
+                + timedelta(minutes=5)
+            )
+
+            db.commit()
+            db.refresh(action)
+
+            formatted_datetime = (
+                selected_appointment.appointment_date.strftime(
+                    "%d %B %Y at %I:%M %p"
+                )
+            )
+
+            return {
+                "reply": (
+                    "Please review the appointment you want to cancel:\n\n"
+                    f"Appointment ID: {selected_appointment.id}\n"
+                    f"Doctor: {doctor.name if doctor else 'Unknown doctor'}\n"
+                    f"Appointment: {formatted_datetime}\n"
+                    f"Status: {selected_appointment.status}\n\n"
+                    "Are you sure you want to cancel this appointment? "
+                    "Please use the Confirm Cancellation option."
+                ),
+                "cancellation_status": "awaiting_confirmation",
+                "action_id": action.id,
+                "appointment": {
+                    "id": selected_appointment.id,
+                    "doctor_name": (
+                        doctor.name if doctor else "Unknown doctor"
+                    ),
+                    "appointment_date": (
+                        selected_appointment.appointment_date.isoformat()
+                    ),
+                    "status": selected_appointment.status
+                }
+            }
+
+        # =================================
+        # 2. DETECT BOOKING REQUEST
+        # =================================
+
+        booking_in_progress = (
+            collecting_action is not None
+        )
+
+        booking_requested = (
+            is_booking_request(message)
+            or booking_in_progress
+        )
+
+        if booking_requested:
+
+            # Patient identification is required.
+            if not chat_session:
+
+                return {
+                    "reply": (
+                        "Before I can help book an appointment, "
+                        "please identify yourself using your "
+                        "registered patient ID and email."
+                    ),
+                    "requires_identification": True
+                }
+
+            # =================================
+            # 3. EXTRACT BOOKING DETAILS USING GROQ
+            # =================================
+
+            current_date = datetime.now(
+                HOSPITAL_TIMEZONE
+            ).date().isoformat()
+
+            extracted = await extract_booking_details(
+                message=message,
+                current_date=current_date
+            )
+
+            # =================================
+            # 4. CREATE OR UPDATE COLLECTING ACTION
+            # =================================
+
+            if collecting_action:
+
+                action = collecting_action
+
+                action_data = dict(
+    collecting_action.action_data or {}
+)
+
+            else:
+
+                action_data = {}
+
+                action = models.PendingAIAction(
+                    session_id=session_id,
+                    patient_id=chat_session.patient_id,
+                    action_type="booking",
+                    action_data={},
+                    status="collecting",
+                    expires_at=(
+                        datetime.now(HOSPITAL_TIMEZONE)
+                        + timedelta(minutes=30)
+                    )
+                )
+
+                db.add(action)
+
+            # Update only fields actually extracted.
+            if extracted.get("doctor_name"):
+
+                action_data["doctor_name"] = (
+                    extracted["doctor_name"]
+                )
+
+            if extracted.get("appointment_date"):
+
+                action_data["appointment_date"] = (
+                    extracted["appointment_date"]
+                )
+
+            if extracted.get("appointment_time"):
+
+                action_data["appointment_time"] = (
+                    extracted["appointment_time"]
+                )
+
+            action.action_data = action_data
+
+            db.commit()
+            db.refresh(action)
+
+            # =================================
+            # 5. ASK FOR MISSING DETAILS
+            # =================================
+
+            missing_prompt = get_booking_prompt(
+                action_data
+            )
+
+            if missing_prompt:
+
+                return {
+                    "reply": missing_prompt,
+                    "booking_status": "collecting",
+                    "action_id": action.id
+                }
+
+            # =================================
+            # 6. MATCH DOCTOR
+            # =================================
+
+            doctor = find_booking_doctor(
+                db,
+                action_data["doctor_name"]
+            )
+
+            if not doctor:
+
+                return {
+                    "reply": (
+                        "I couldn't uniquely identify that doctor "
+                        "in our hospital records. Please provide "
+                        "the doctor's full registered name."
+                    ),
+                    "booking_status": "collecting",
+                    "action_id": action.id
+                }
+
+            if not doctor.available:
+
+                return {
+                    "reply": (
+                        f"{doctor.name} is currently unavailable. "
+                        "Please choose another doctor."
+                    ),
+                    "booking_status": "collecting",
+                    "action_id": action.id
+                }
+
+            # =================================
+            # 7. VALIDATE DATE AND TIME
+            # =================================
+
+            try:
+
+                appointment_datetime = get_booking_datetime(
+                    action_data
+                )
+
+                appointment_datetime = validate_appointment_slot(
+                    appointment_datetime
+                )
+
+            except (ValueError, TypeError):
+
+                return {
+                    "reply": (
+                        "I couldn't understand the appointment "
+                        "date or time. Please provide them again."
+                    ),
+                    "booking_status": "collecting",
+                    "action_id": action.id
+                }
+
+            except HTTPException as exc:
+
+                return {
+                    "reply": str(exc.detail),
+                    "booking_status": "collecting",
+                    "action_id": action.id
+                }
+
+            # =================================
+            # 8. CHECK SLOT AVAILABILITY
+            # =================================
+
+            slot_available = is_booking_slot_available(
+                db=db,
+                doctor_id=doctor.id,
+                appointment_datetime=appointment_datetime,
+                exclude_action_id=action.id
+            )
+
+            if not slot_available:
+
+                return {
+                    "reply": (
+                        f"Sorry, {doctor.name} already has an "
+                        "appointment during that time. "
+                        "Please provide another appointment time."
+                    ),
+                    "booking_status": "collecting",
+                    "action_id": action.id
+                }
+
+            # =================================
+            # 9. SAVE PENDING CONFIRMATION
+            # =================================
+
+            action_data["doctor_id"] = doctor.id
+
+            action_data["doctor_name"] = doctor.name
+
+            action_data["appointment_datetime"] = (
+                appointment_datetime.isoformat()
+            )
+
+            action.action_data = action_data
+
+            action.status = "pending"
+
+            action.expires_at = (
+                datetime.now(HOSPITAL_TIMEZONE)
+                + timedelta(minutes=5)
+            )
+
+            db.commit()
+
+            # =================================
+            # 10. SHOW BOOKING SUMMARY
+            # =================================
+
+            patient = db.query(
+                models.Patient
+            ).filter(
+                models.Patient.id == chat_session.patient_id
+            ).first()
+
+            formatted_datetime = appointment_datetime.strftime(
+                "%d %B %Y at %I:%M %p"
+            )
+
+            return {
+                "reply": (
+                    "Please review your appointment details:\n\n"
+                    f"Patient: {patient.name}\n"
+                    f"Doctor: {doctor.name}\n"
+                    f"Specialization: {doctor.specialization}\n"
+                    f"Appointment: {formatted_datetime}\n\n"
+                    "Would you like to confirm this appointment? "
+                    "Please use the Confirm Booking option."
+                ),
+                "booking_status": "awaiting_confirmation",
+                "action_id": action.id,
+                "appointment": {
+                    "patient_name": patient.name,
+                    "doctor_name": doctor.name,
+                    "specialization": doctor.specialization,
+                    "appointment_datetime": (
+                        appointment_datetime.isoformat()
+                    )
+                }
+            }
+
+        # =================================
+        # 11. NORMAL HEALTHCARE CHAT
+        # =================================
+
+        services = db.query(
+            models.HealthcareService
+        ).all()
+
+        healthcare_services = [
+            {
+                "name": service.name,
+                "department": service.department,
+                "description": service.description,
+                "available": service.available
+            }
+            for service in services
+        ]
+
+        doctors = db.query(
+            models.Doctor
+        ).all()
+
+        doctor_data = [
+            {
+                "id": doctor.id,
+                "name": doctor.name,
+                "specialization": doctor.specialization,
+                "available": doctor.available
+            }
+            for doctor in doctors
+        ]
+
+        availability_keywords = [
+            "available",
+            "availability",
+            "free slot",
+            "free slots",
+            "appointment slot",
+            "appointment slots",
+            "slots",
+            "schedule"
+        ]
+
+        is_availability_question = any(
+            keyword in message.lower()
+            for keyword in availability_keywords
+        )
+
+        doctor_slots = []
+
+        if is_availability_question:
+
+            appointment_day = extract_requested_date(
+                message
+            )
+
+            matching_doctors = find_matching_doctors(
+                message,
+                doctors
+            )
+
+            all_doctors_phrases = [
+                "which doctors",
+                "available doctors",
+                "doctors available",
+                "any doctor",
+                "who is available",
+                "who are available"
+            ]
+
+            if (
+                not matching_doctors
+                and any(
+                    phrase in message.lower()
+                    for phrase in all_doctors_phrases
+                )
+            ):
+
+                matching_doctors = doctors
+
+            if appointment_day and matching_doctors:
+
+                for doctor in matching_doctors:
+
+                    slot_information = retrieve_doctor_slots(
+                        doctor=doctor,
+                        appointment_day=appointment_day,
+                        db=db
+                    )
+
+                    doctor_slots.append(
+                        slot_information
+                    )
+
+            elif appointment_day and not matching_doctors:
+
+                doctor_slots = [{
+                    "status": "no_matching_doctor",
+                    "message": (
+                        "No matching doctor was identified "
+                        "in the hospital records."
+                    )
+                }]
+
+        reply = await generate_agent_response(
+            message=message,
+            healthcare_services=healthcare_services,
+            doctors=doctor_data,
+            doctor_slots=doctor_slots
+        )
+
+        return {
+            "reply": reply
+        }
+
+    except HTTPException:
+        raise
+
+    except ValueError as exc:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
+        )
+
+    except Exception:
+
+        logger.exception(
+            "AI chat request failed"
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "AI service or hospital information "
+                "is temporarily unavailable."
+            )
+        )
+
+
+# =================================
+# CONFIRM AI BOOKING API
+# =================================
+
+@app.post("/ai/confirm-booking")
+def confirm_ai_booking(
+    request: AIConfirmBookingRequest,
+    db: Session = Depends(get_db)
+):
+
+    # =================================
+    # 1. VERIFY PATIENT SESSION
+    # =================================
+
+    chat_session = get_active_chat_session(
+        db,
+        request.session_id
+    )
+
+    if not chat_session:
+
+        raise HTTPException(
+            status_code=401,
+            detail="Your chat session has expired. Please identify yourself again."
+        )
+
+    # =================================
+    # 2. FIND THE PENDING BOOKING
+    # =================================
+
+    action = db.query(
+        models.PendingAIAction
+    ).filter(
+        models.PendingAIAction.id == request.action_id,
+        models.PendingAIAction.session_id == request.session_id,
+        models.PendingAIAction.patient_id == chat_session.patient_id,
+        models.PendingAIAction.action_type == "booking"
+    ).first()
+
+    if not action:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Booking request not found."
+        )
+
+    if action.status != "pending":
+
+        raise HTTPException(
+            status_code=400,
+            detail="This booking request is no longer awaiting confirmation."
+        )
+
+    # =================================
+    # 3. CHECK CONFIRMATION EXPIRY
+    # =================================
+
+    now = datetime.now(HOSPITAL_TIMEZONE)
+
+    expiry = action.expires_at
+
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(
+            tzinfo=HOSPITAL_TIMEZONE
+        )
+
+    if expiry <= now:
+
+        action.status = "expired"
+
+        db.commit()
+
+        raise HTTPException(
+            status_code=400,
+            detail="Your booking confirmation has expired. Please start again."
+        )
+
+    # =================================
+    # 4. RETRIEVE BOOKING DETAILS
+    # =================================
+
+    action_data = action.action_data or {}
+
+    doctor = db.query(
+        models.Doctor
+    ).filter(
+        models.Doctor.id == action_data.get("doctor_id")
+    ).first()
+
+    if not doctor or not doctor.available:
+
+        raise HTTPException(
+            status_code=400,
+            detail="The selected doctor is currently unavailable."
+        )
+
+    try:
+
+        appointment_datetime = datetime.fromisoformat(
+            action_data["appointment_datetime"]
+        )
+
+        appointment_datetime = validate_appointment_slot(
+            appointment_datetime
+        )
+
+    except (KeyError, ValueError, TypeError):
+
+        raise HTTPException(
+            status_code=400,
+            detail="The saved appointment details are invalid."
+        )
+
+    # =================================
+    # 5. RECHECK SLOT AVAILABILITY
+    # =================================
+
+    slot_available = is_booking_slot_available(
+        db=db,
+        doctor_id=doctor.id,
+        appointment_datetime=appointment_datetime,
+        exclude_action_id=action.id
+    )
+
+    if not slot_available:
+
+        action.status = "cancelled"
+
+        db.commit()
+
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Sorry, this appointment slot is no longer "
+                "available. Please start a new booking."
+            )
+        )
+
+    # =================================
+    # 6. CREATE APPOINTMENT
+    # =================================
+
+    appointment = models.Appointment(
+        patient_id=chat_session.patient_id,
+        doctor_id=doctor.id,
+        appointment_date=appointment_datetime,
+        status="pending"
+    )
+
+    db.add(appointment)
+
+    # Mark the AI action as completed.
+    action.status = "confirmed"
+
+    try:
+
+        db.commit()
+
+        db.refresh(appointment)
+
+    except Exception:
+
+        db.rollback()
+
+        logger.exception(
+            "AI appointment booking failed"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to complete the appointment booking."
+        )
+
+    # =================================
+    # 7. RETURN CONFIRMED RESULT
+    # =================================
+
+    return {
+        "success": True,
+        "message": "Your appointment has been booked successfully.",
+        "appointment": {
+            "id": appointment.id,
+            "patient_id": appointment.patient_id,
+            "doctor_id": appointment.doctor_id,
+            "doctor_name": doctor.name,
+            "appointment_date": (
+                appointment.appointment_date.isoformat()
+            ),
+            "status": appointment.status
+        }
+    }
+
+
+
+# =================================
+# CONFIRM AI APPOINTMENT ACTION API
+# Supports cancellation and rescheduling
+# =================================
+
+@app.post("/ai/confirm-action")
+def confirm_ai_action(
+    request: AIConfirmActionRequest,
+    db: Session = Depends(get_db)
+):
+
+    # =================================
+    # 1. VERIFY PATIENT SESSION
+    # =================================
+
+    chat_session = get_active_chat_session(
+        db,
+        request.session_id
+    )
+
+    if not chat_session:
+        raise HTTPException(
+            status_code=401,
+            detail="Your chat session has expired. Please identify yourself again."
+        )
+
+    # =================================
+    # 2. FIND PENDING ACTION
+    # =================================
+
+    action = db.query(
+        models.PendingAIAction
+    ).filter(
+        models.PendingAIAction.id == request.action_id,
+        models.PendingAIAction.session_id == request.session_id,
+        models.PendingAIAction.patient_id == chat_session.patient_id,
+        models.PendingAIAction.action_type.in_([
+            "cancellation",
+            "rescheduling"
+        ])
+    ).first()
+
+    if not action:
+        raise HTTPException(
+            status_code=404,
+            detail="Appointment action not found."
+        )
+
+    if action.status != "pending":
+        raise HTTPException(
+            status_code=400,
+            detail="This appointment action is no longer awaiting confirmation."
+        )
+
+    # =================================
+    # 3. CHECK CONFIRMATION EXPIRY
+    # =================================
+
+    now = datetime.now(HOSPITAL_TIMEZONE)
+
+    expiry = action.expires_at
+
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(
+            tzinfo=HOSPITAL_TIMEZONE
+        )
+
+    if expiry <= now:
+
+        action.status = "expired"
+        db.commit()
+
+        raise HTTPException(
+            status_code=400,
+            detail="Your confirmation has expired. Please start again."
+        )
+
+    action_data = action.action_data or {}
+
+    # =================================
+    # 4. FIND ORIGINAL APPOINTMENT
+    # =================================
+
+    appointment = db.query(
+        models.Appointment
+    ).filter(
+        models.Appointment.id == action_data.get("appointment_id"),
+        models.Appointment.patient_id == chat_session.patient_id
+    ).first()
+
+    if not appointment:
+        raise HTTPException(
+            status_code=404,
+            detail="The appointment could not be found."
+        )
+
+    if appointment.status not in ACTIVE_APPOINTMENT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail="This appointment is no longer active."
+        )
+
+    # =================================
+    # 5. VERIFY ORIGINAL APPOINTMENT DETAILS
+    # =================================
+
+    original_date = action_data.get(
+        "original_appointment_date"
+    )
+
+    original_doctor_id = action_data.get(
+        "original_doctor_id"
+    )
+
+    if not original_date or original_doctor_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="The saved appointment details are incomplete."
+        )
+
+    try:
+
+        saved_original_date = normalize_appointment_datetime(
+            datetime.fromisoformat(original_date)
+        )
+
+        current_original_date = normalize_appointment_datetime(
+            appointment.appointment_date
+        )
+
+    except (ValueError, TypeError):
+
+        raise HTTPException(
+            status_code=400,
+            detail="The saved appointment date is invalid."
+        )
+
+    if (
+        appointment.doctor_id != original_doctor_id
+        or current_original_date != saved_original_date
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The appointment details have changed. Please start again."
+        )
+
+    # =================================
+    # 6. HANDLE CANCELLATION
+    # =================================
+
+    if action.action_type == "cancellation":
+
+        appointment.status = "cancelled"
+        action.status = "confirmed"
+
+        try:
+
+            db.commit()
+            db.refresh(appointment)
+
+        except Exception:
+
+            db.rollback()
+
+            logger.exception(
+                "AI appointment cancellation failed"
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to cancel the appointment."
+            )
+
+        doctor = db.query(
+            models.Doctor
+        ).filter(
+            models.Doctor.id == appointment.doctor_id
+        ).first()
+
+        return {
+            "success": True,
+            "message": "Your appointment has been cancelled successfully.",
+            "appointment": {
+                "id": appointment.id,
+                "patient_id": appointment.patient_id,
+                "doctor_id": appointment.doctor_id,
+                "doctor_name": doctor.name if doctor else "Unknown doctor",
+                "appointment_date": appointment.appointment_date.isoformat(),
+                "status": appointment.status
+            }
+        }
+
+    # =================================
+    # 7. HANDLE RESCHEDULING
+    # =================================
+
+    if action.action_type == "rescheduling":
+
+        doctor = db.query(
+            models.Doctor
+        ).filter(
+            models.Doctor.id == appointment.doctor_id
+        ).first()
+
+        if not doctor or not doctor.available:
+
+            raise HTTPException(
+                status_code=400,
+                detail="The doctor is currently unavailable."
+            )
+
+        # Retrieve the requested new appointment date.
+        try:
+
+            new_appointment_datetime = datetime.fromisoformat(
+                action_data["new_appointment_datetime"]
+            )
+
+            new_appointment_datetime = validate_appointment_slot(
+                new_appointment_datetime
+            )
+
+        except (KeyError, ValueError, TypeError):
+
+            raise HTTPException(
+                status_code=400,
+                detail="The new appointment details are invalid."
+            )
+
+        except HTTPException:
+            raise
+
+        # Recheck availability before changing the appointment.
+        slot_available = is_booking_slot_available(
+            db=db,
+            doctor_id=doctor.id,
+            appointment_datetime=new_appointment_datetime,
+            exclude_action_id=action.id,
+            exclude_appointment_id=appointment.id
+        )
+
+        if not slot_available:
+
+            action.status = "cancelled"
+            db.commit()
+
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Sorry, this slot is no longer available. "
+                    "Please start a new rescheduling request."
+                )
+            )
+
+        # Update the EXISTING appointment.
+        # Do not create a new appointment.
+        appointment.appointment_date = new_appointment_datetime
+
+        action.status = "confirmed"
+
+        try:
+
+            db.commit()
+            db.refresh(appointment)
+
+        except Exception:
+
+            db.rollback()
+
+            logger.exception(
+                "AI appointment rescheduling failed"
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to reschedule the appointment."
+            )
+
+        return {
+            "success": True,
+            "message": "Your appointment has been rescheduled successfully.",
+            "appointment": {
+                "id": appointment.id,
+                "patient_id": appointment.patient_id,
+                "doctor_id": appointment.doctor_id,
+                "doctor_name": doctor.name,
+                "old_appointment_date": original_date,
+                "appointment_date": appointment.appointment_date.isoformat(),
+                "status": appointment.status
+            }
+        }
+
+    raise HTTPException(
+        status_code=400,
+        detail="Unsupported appointment action."
+    )
+
+
+
+@app.post("/ai/identify-patient")
+def identify_ai_patient(
+    request: AIIdentifyPatientRequest,
+    db: Session = Depends(get_db)
+):
+    # Find patient using both patient ID and registered email
+    patient = db.query(models.Patient).filter(
+        models.Patient.id == request.patient_id,
+        models.Patient.email == str(request.email).strip().lower()
+    ).first()
+
+    if not patient:
+        raise HTTPException(
+            status_code=404,
+            detail="Patient ID and registered email do not match."
+        )
+
+    # Check whether this chat session already belongs to another patient
+    existing_session = db.query(models.AIChatSession).filter(
+        models.AIChatSession.session_id == request.session_id
+    ).first()
+
+    if existing_session:
+        if existing_session.patient_id != patient.id:
+            raise HTTPException(
+                status_code=403,
+                detail="This chat session is already associated with another patient."
+            )
+
+        existing_session.expires_at = (
+            datetime.now(HOSPITAL_TIMEZONE) + timedelta(hours=24)
+        )
+
+        db.commit()
+
+        return {
+            "success": True,
+            "message": "Patient already identified for this chat session.",
+            "patient_id": patient.id,
+            "patient_name": patient.name
+        }
+
+    # Register a new chat session
+    new_session = models.AIChatSession(
+        session_id=request.session_id,
+        patient_id=patient.id,
+        expires_at=datetime.now(HOSPITAL_TIMEZONE) + timedelta(hours=24)
+    )
+
+    db.add(new_session)
+    db.commit()
+
+    return {
+        "success": True,
+        "message": "Patient identified successfully.",
+        "patient_id": patient.id,
+        "patient_name": patient.name
+    }
