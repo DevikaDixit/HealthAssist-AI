@@ -1533,3 +1533,14 @@ footer {
     flex-direction: column;
   }
 }
+
+.ai-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.ai-action-buttons button {
+  margin: 0;
+}

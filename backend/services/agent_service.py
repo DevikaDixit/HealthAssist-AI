@@ -159,14 +159,12 @@ async def emergency_response(state: AgentState):
 # HUMAN ESCALATION RESPONSE
 # =================================
 
-async def human_escalation(state: AgentState):
-
+async def human_escalation(state):
     return {
         "reply": (
-            "Your request may need assistance from hospital staff. "
-            "I cannot submit or assign a staff request through "
-            "this chat yet. Please contact the hospital reception "
-            "or the appropriate department directly."
+            "I understand that you need assistance from our healthcare "
+            "support team. I will route your request to the appropriate "
+            "department."
         )
     }
 

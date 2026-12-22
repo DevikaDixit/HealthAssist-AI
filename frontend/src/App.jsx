@@ -42,15 +42,78 @@ import {
   getHealthcareServices
 } from "./services/healthcareService";
 
+import Login from "./pages/Login";
+import { getLoggedInUser, logoutUser } from "./services/authService";
+import api from "./services/api";
 import "./App.css";
-import API from "./services/api";
 
 function App() {
+ const [currentUser, setCurrentUser] = useState(getLoggedInUser);
+ // API data states
+  const [patients, setPatients] = useState([]);
+  const [doctors, setDoctors] = useState([]);
+  const [appointments, setAppointments] = useState([]);
+  const [staffRequests, setStaffRequests] = useState([]);
+  const [healthcareServices, setHealthcareServices] = useState([]);
+  
+    
   const [activePage, setActivePage] = useState("Dashboard");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
 
-  // API data states
-  const [patients, setPatients] = useState([]);
+const handleLogin = (user) => {
+  // Start a completely new AI session for this login
+  setChatSessionId(crypto.randomUUID());
+  setChatSessionReady(false);
+
+  // Clear previous conversation
+  setChatMessages([
+    {
+      sender: "ai",
+      text: "Hello! Welcome to HealthAssist AI. How can I help you today?"
+    }
+  ]);
+
+  setChatInput("");
+
+  // Open dashboard after successful login
+  setActivePage("Dashboard");
+
+  // Load the logged-in user's dashboard
+  setCurrentUser(user);
+};
+
+const handleLogout = () => {
+  logoutUser();
+
+  // Clear logged-in user
+  setCurrentUser(null);
+
+  // Clear dashboard data
+  setPatients([]);
+  setDoctors([]);
+  setAppointments([]);
+  setStaffRequests([]);
+  setHealthcareServices([]);
+
+  // Clear AI conversation and session
+  setChatSessionId(crypto.randomUUID());
+  setChatSessionReady(false);
+
+  setChatMessages([
+    {
+      sender: "ai",
+      text: "Hello! Welcome to HealthAssist AI. How can I help you today?"
+    }
+  ]);
+
+  setChatInput("");
+
+  // Return to dashboard for the next login
+  setActivePage("Dashboard");
+};
+  
   // Patient information states
   const [patientSearch, setPatientSearch] = useState("");
   const [selectedPatient, setSelectedPatient] = useState(null);
@@ -66,7 +129,7 @@ function App() {
   const [patientUpdateLoading, setPatientUpdateLoading] = useState(false);
   const [patientUpdateMessage, setPatientUpdateMessage] = useState("");
   const [patientUpdateError, setPatientUpdateError] = useState("");
-  const [doctors, setDoctors] = useState([]);
+ 
   const [doctorSearch, setDoctorSearch] = useState("");
   const [specializationFilter, setSpecializationFilter] = useState("All");
   // Doctor availability checker states
@@ -80,7 +143,8 @@ function App() {
 ];
 
 const filteredDoctors = doctors.filter((doctor) => {
-  const matchesSearch = doctor.name
+
+  const matchesSearch = (doctor.name || "")
     .toLowerCase()
     .includes(doctorSearch.toLowerCase());
 
@@ -91,9 +155,7 @@ const filteredDoctors = doctors.filter((doctor) => {
   return matchesSearch && matchesSpecialization;
 });
 
-
-  const [appointments, setAppointments] = useState([]);
-  const [staffRequests, setStaffRequests] = useState([]);
+  
   // Staff Escalation states
   const [staffRequestQuery, setStaffRequestQuery] = useState("");
   const [staffRequestPatient, setStaffRequestPatient] = useState("");
@@ -103,7 +165,6 @@ const filteredDoctors = doctors.filter((doctor) => {
   const [staffRequestMessage, setStaffRequestMessage] = useState("");
   const [resolvingRequestId, setResolvingRequestId] = useState(null);
   const [resolutionNotes, setResolutionNotes] = useState({});
-  const [healthcareServices, setHealthcareServices] = useState([]);
   // Healthcare Services filters
   const [serviceSearch, setServiceSearch] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("All");
@@ -140,8 +201,7 @@ const filteredHealthcareServices = healthcareServices.filter(
     );
   }
 );
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+
 
   // Appointment management states
   const [showBookingForm, setShowBookingForm] = useState(false);
@@ -163,39 +223,37 @@ const filteredHealthcareServices = healthcareServices.filter(
     appointment_date: ""
   });
 
-// AI Assistant chat states
-const [chatMessages, setChatMessages] = useState([
-  {
-    sender: "ai",
-    text: "Hello! Welcome to HealthAssist AI. How can I help you today?"
-  }
-]);
+  // AI Assistant chat states
+  const [chatMessages, setChatMessages] = useState([
+    {
+      sender: "ai",
+      text: "Hello! Welcome to HealthAssist AI. How can I help you today?"
+    }
+  ]);
 
-const [chatInput, setChatInput] = useState("");
-const [chatLoading, setChatLoading] = useState(false);
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [confirmingActionId, setConfirmingActionId] = useState(null);
 
-// AI appointment booking session
+// AI session management
 const [chatSessionId, setChatSessionId] = useState(
-  () => `healthassist-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  () => crypto.randomUUID()
 );
 
-// Patient identification
-const [requiresPatientIdentification, setRequiresPatientIdentification] =
-  useState(false);
+const [chatSessionReady, setChatSessionReady] = useState(false);
 
-const [identificationForm, setIdentificationForm] = useState({
-  patient_id: "",
-  email: ""
-});
+// Fetch dashboard data based on the logged-in user's role
+useEffect(() => {
+  if (!currentUser) {
+    return;
+  }
 
-const [identificationLoading, setIdentificationLoading] = useState(false);
-const [identificationError, setIdentificationError] = useState("");
+  const fetchDashboardData = async () => {
+    try {
+      setLoading(true);
+      setError("");
 
-  // Fetch dashboard data
-  useEffect(() => {
-    
-    const fetchDashboardData = async () => {
-      try {
+      if (currentUser.role === "admin") {
         const [
           patientData,
           doctorData,
@@ -216,17 +274,86 @@ const [identificationError, setIdentificationError] = useState("");
         setStaffRequests(staffRequestData);
         setHealthcareServices(healthcareServiceData);
 
-      } catch (err) {
-        console.error("Error fetching dashboard data:", err);
-        setError("Unable to load dashboard data. Please check your backend.");
-      } finally {
-        setLoading(false);
+      } else if (currentUser.role === "patient") {
+        const [
+          doctorData,
+          appointmentData,
+          healthcareServiceData
+        ] = await Promise.all([
+          getDoctors(),
+          getAppointments(),
+          getHealthcareServices()
+        ]);
+
+        setPatients([]);
+        setDoctors(doctorData);
+        setAppointments(appointmentData);
+        setStaffRequests([]);
+        setHealthcareServices(healthcareServiceData);
       }
-    };
 
+    } catch (err) {
+      console.error("Error fetching dashboard data:", err);
 
-    fetchDashboardData();
-  }, []);
+      setError(
+        err.response?.data?.detail ||
+        "Unable to load dashboard data. Please check your backend."
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  fetchDashboardData();
+
+}, [currentUser]);
+
+// Automatically initialize the logged-in patient's AI session
+useEffect(() => {
+  let isMounted = true;
+
+  const initializeAISession = async () => {
+    setChatSessionReady(false);
+
+    if (!currentUser) {
+      return;
+    }
+
+    // Admin does not need a patient session
+    if (currentUser.role !== "patient") {
+      setChatSessionReady(true);
+      return;
+    }
+
+    try {
+      // The backend should identify the patient from the JWT.
+      // Do not send patient_id or email from the frontend.
+      await api.post("/ai/identify-patient", {
+        session_id: chatSessionId
+      });
+
+      if (isMounted) {
+        setChatSessionReady(true);
+        console.log("AI patient session initialized.");
+      }
+    } catch (error) {
+      console.error(
+        "AI patient session initialization failed:",
+        error.response?.data || error
+      );
+
+      if (isMounted) {
+        setChatSessionReady(false);
+      }
+    }
+  };
+
+  initializeAISession();
+
+  return () => {
+    isMounted = false;
+  };
+}, [currentUser, chatSessionId]);
 
   // Calculate pending staff requests
   const pendingRequests = staffRequests.filter(
@@ -291,7 +418,6 @@ const filteredAppointments = appointments
   { name: "Doctors", icon: Stethoscope },
   { name: "Healthcare Services", icon: HeartPulse },
   { name: "Patients", icon: Users },
-  { name: "Staff Escalation", icon: MessageCircle },
   { name: "AI Assistant", icon: MessageCircle }
 ];
 
@@ -661,135 +787,96 @@ const handleCheckDoctorAvailability = async (event) => {
     });
   };
 
-  // Generate demonstration AI Assistant responses
-  const generateAssistantReply = (message) => {
-    const query = message.toLowerCase();
+// Confirm an AI booking, cancellation or rescheduling request
+const handleConfirmAIAction = async (message) => {
+  if (!message.actionId || confirmingActionId !== null) {
+    return;
+  }
 
-    // Emergency detection
-    const emergencyKeywords = [
-      "chest pain",
-      "difficulty breathing",
-      "cannot breathe",
-      "can't breathe",
-      "severe bleeding",
-      "unconscious",
-      "stroke",
-      "seizure",
-      "emergency"
-    ];
+  const actionId = message.actionId;
 
-    if (emergencyKeywords.some((word) => query.includes(word))) {
-      return "This may be a medical emergency. Please seek immediate medical assistance. If you are in India, call 112 or contact your nearest emergency department. Do not wait for a chatbot response. I cannot assess or diagnose your condition.";
+  setConfirmingActionId(actionId);
+
+  try {
+    let response;
+
+    // Booking uses its own confirmation endpoint
+    if (message.bookingStatus === "awaiting_confirmation") {
+      response = await api.post("/ai/confirm-booking", {
+        session_id: chatSessionId,
+        action_id: actionId
+      });
     }
 
-    // Appointment assistance
-    if (
-      query.includes("book") ||
-      query.includes("appointment")
+    // Cancellation and rescheduling share this endpoint
+    else if (
+      message.cancellationStatus === "awaiting_confirmation" ||
+      message.reschedulingStatus === "awaiting_confirmation"
     ) {
-      return "I can help you with appointment information. You can book an appointment using our Appointment Management page. Please visit the Appointments section to select a patient, doctor and appointment date.";
+      response = await api.post("/ai/confirm-action", {
+        session_id: chatSessionId,
+        action_id: actionId
+      });
+    } else {
+      return;
     }
 
-    // Doctor information
-    if (
-      query.includes("doctor") ||
-      query.includes("specialist") ||
-      query.includes("cardiologist") ||
-      query.includes("cardiology")
-    ) {
-      let matchingDoctors = doctors.filter(
-        (doctor) => doctor.available
-      );
+    const result = response.data;
 
-      if (
-        query.includes("cardiologist") ||
-        query.includes("cardiology")
-      ) {
-        matchingDoctors = matchingDoctors.filter(
-          (doctor) =>
-            doctor.specialization?.toLowerCase().includes("cardiology")
-        );
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text: result.message || "Your appointment action was completed successfully."
       }
+    ]);
 
-      if (matchingDoctors.length === 0) {
-        return "There are currently no matching doctors marked as available in our records. Please contact hospital reception for assistance.";
+    // Refresh appointment data after successful confirmation
+    try {
+      await refreshAppointments();
+    } catch (refreshError) {
+      console.error("Unable to refresh appointments:", refreshError);
+    }
+
+  } catch (error) {
+    console.error(
+      "AI action confirmation failed:",
+      error.response?.data || error
+    );
+
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text:
+          error.response?.data?.detail ||
+          "Unable to confirm this request. Please try again."
       }
+    ]);
 
-      const doctorList = matchingDoctors
-        .map(
-          (doctor) =>
-            `${doctor.name} - ${doctor.specialization}`
-        )
-        .join("\n");
-
-      return `Here are the doctors currently marked as available in our records:\n\n${doctorList}\n\nYou can visit the Doctors page to see more information.`;
-    }
-
-    // Appointment cancellation and rescheduling
-    if (
-      query.includes("cancel") ||
-      query.includes("reschedule")
-    ) {
-      return "You can manage your existing appointments through the Appointment Management page. You can view and cancel appointments there. Rescheduling through the chatbot will be added in a later development stage.";
-    }
-
-    // Patient information
-    if (
-      query.includes("patient") ||
-      query.includes("medical record") ||
-      query.includes("patient details")
-    ) {
-      return "Patient information is available only through an authenticated and authorized workflow. Please contact patient administration if you need help accessing or correcting your records.";
-    }
-
-    // Billing assistance
-    if (
-      query.includes("billing") ||
-      query.includes("payment") ||
-      query.includes("bill")
-    ) {
-      return "For billing and payment-related questions, your request should be handled by the hospital billing department.";
-    }
-
-    // Medical safety
-    if (
-      query.includes("report") ||
-      query.includes("diagnosis") ||
-      query.includes("medicine") ||
-      query.includes("prescription")
-    ) {
-      return "I cannot interpret medical reports, diagnose conditions or recommend prescription medicines. Please contact a qualified healthcare professional for assistance.";
-    }
-
-    // Hospital information
-    if (
-      query.includes("hospital hours") ||
-      query.includes("working hours") ||
-      query.includes("opening hours")
-    ) {
-      return "Hospital working hours have not yet been configured in our verified hospital information database. Please contact hospital reception for accurate information.";
-    }
-
-    // Greeting
-    if (
-      query.includes("hello") ||
-      query.includes("hi") ||
-      query.includes("hey")
-    ) {
-      return "Hello! I'm your HealthAssist AI assistant. I can help with appointment information, available doctors and general healthcare service queries. How can I assist you?";
-    }
-
-    return "I'm here to help with appointments, doctor information and general hospital services. Could you please provide a little more detail? For medical concerns, please contact a qualified healthcare professional.";
-  };
-
+  } finally {
+    setConfirmingActionId(null);
+  }
+};
   // Send chat message
-// Send message to the Groq-powered backend AI agent
+ 
 const handleSendMessage = async (event) => {
   event.preventDefault();
 
   const message = chatInput.trim();
 
   if (!message || chatLoading) return;
+
+  if (currentUser.role === "patient" && !chatSessionReady) {
+  setChatMessages((previousMessages) => [
+    ...previousMessages,
+    {
+      sender: "ai",
+      text: "Your patient session is not ready. Please wait or log in again."
+    }
+  ]);
+  return;
+}
 
   setChatMessages((previousMessages) => [
     ...previousMessages,
@@ -803,154 +890,36 @@ const handleSendMessage = async (event) => {
   setChatLoading(true);
 
   try {
-    const response = await API.post("/ai/chat", {
-      message: message,
-      session_id: chatSessionId
-    });
+    const response = await api.post("/ai/chat", {
+  message: message,
+  session_id: chatSessionId
+});
 
     const data = response.data;
-
-    const assistantReply =
-      data?.reply ||
-      "I couldn't generate a response. Please try again.";
-
-    if (data?.requires_identification) {
-      setRequiresPatientIdentification(true);
-    }
-
-    setChatMessages((previousMessages) => [
-      ...previousMessages,
-      {
-         sender: "ai",
-    text: assistantReply,
-    bookingStatus: data?.booking_status || null,
-    reschedulingStatus: data?.rescheduling_status || null,
-    cancellationStatus: data?.cancellation_status || null,
-    actionId: data?.action_id || null
-      }
-    ]);
-
-  } catch (err) {
-    console.error("AI Chat Error:", err);
-
-    const errorMessage =
-      err.response?.data?.detail ||
-      "Unable to connect to the AI assistant. Please try again.";
 
     setChatMessages((previousMessages) => [
       ...previousMessages,
       {
         sender: "ai",
-        text: errorMessage
+        text: data.reply || "Please try again.",
+        actionId: data.action_id || null,
+        bookingStatus: data.booking_status || null,
+        cancellationStatus: data.cancellation_status || null,
+        reschedulingStatus: data.rescheduling_status || null,
+        appointment: data.appointment || null
       }
     ]);
 
-  } finally {
-    setChatLoading(false);
-  }
-};
-
-// Identify patient before using AI appointment booking
-const handleIdentifyPatient = async (event) => {
-  event.preventDefault();
-
-  setIdentificationError("");
-
-  if (
-    !identificationForm.patient_id ||
-    !identificationForm.email.trim()
-  ) {
-    setIdentificationError(
-      "Please enter your patient ID and registered email."
-    );
-    return;
-  }
-
-  try {
-    setIdentificationLoading(true);
-
-    const response = await API.post("/ai/identify-patient", {
-      session_id: chatSessionId,
-      patient_id: Number(identificationForm.patient_id),
-      email: identificationForm.email.trim()
-    });
-
-    if (response.data?.session_id) {
-      setChatSessionId(response.data.session_id);
-    }
-
-    setRequiresPatientIdentification(false);
-
-    setIdentificationForm({
-      patient_id: "",
-      email: ""
-    });
+  } catch (error) {
+    console.error("AI Chat Error:", error);
 
     setChatMessages((previousMessages) => [
       ...previousMessages,
       {
         sender: "ai",
         text:
-          response.data?.message ||
-          "Patient identification successful. Please send your appointment booking request again."
-      }
-    ]);
-
-  } catch (err) {
-    console.error("Patient identification error:", err);
-
-    setIdentificationError(
-      err.response?.data?.detail ||
-      "Patient identification failed. Please check your details."
-    );
-
-  } finally {
-    setIdentificationLoading(false);
-  }
-};
-// Confirm AI appointment booking
-const handleConfirmAIBooking = async (actionId) => {
-  if (!actionId || chatLoading) return;
-
-  try {
-    setChatLoading(true);
-
-    const response = await API.post("/ai/confirm-booking", {
-      session_id: chatSessionId,
-      action_id: actionId
-    });
-
-    const data = response.data;
-
-    const successMessage =
-      data?.message ||
-      data?.reply ||
-      `Appointment booked successfully! Appointment ID: ${
-        data?.appointment_id || "Created"
-      }`;
-
-    setChatMessages((previousMessages) => [
-      ...previousMessages,
-      {
-        sender: "ai",
-        text: successMessage
-      }
-    ]);
-
-    await refreshAppointments();
-
-  } catch (err) {
-    console.error("AI booking confirmation error:", err);
-
-    const errorMessage =
-      err.response?.data?.detail ||
-      "Unable to confirm this appointment. Please try again.";
-
-    setChatMessages((previousMessages) => [
-      ...previousMessages,
-      {
-        sender: "ai",
-        text: errorMessage
+          error.response?.data?.detail ||
+          "Unable to connect to HealthAssist AI. Please try again."
       }
     ]);
 
@@ -959,51 +928,26 @@ const handleConfirmAIBooking = async (actionId) => {
   }
 };
 
-const handleConfirmAIAction = async (actionId, actionType) => {
-  if (!actionId || chatLoading) return;
+  // Fetch selected patient details
+const handleSelectPatient = async (patientId) => {
+  setSelectedPatient(null);
+  setPatientDetailsError("");
 
   try {
-    setChatLoading(true);
+    setPatientDetailsLoading(true);
 
-    const response = await API.post("/ai/confirm-action", {
-      session_id: chatSessionId,
-      action_id: actionId
-    });
+    const patientData = await getPatientById(patientId);
 
-    const data = response.data;
-
-    setChatMessages((previousMessages) => [
-      ...previousMessages,
-      {
-        sender: "ai",
-        text:
-          data?.message ||
-          `Your appointment ${actionType} was successful.`
-      }
-    ]);
-
-    await refreshAppointments();
-
+    setSelectedPatient(patientData);
   } catch (err) {
-    console.error(
-      `AI ${actionType} confirmation error:`,
-      err
-    );
+    console.error("Error fetching patient details:", err);
 
-    const errorMessage =
+    setPatientDetailsError(
       err.response?.data?.detail ||
-      `Unable to ${actionType} your appointment. Please try again.`;
-
-    setChatMessages((previousMessages) => [
-      ...previousMessages,
-      {
-        sender: "ai",
-        text: errorMessage
-      }
-    ]);
-
+      "Unable to load patient details. Please try again."
+    );
   } finally {
-    setChatLoading(false);
+    setPatientDetailsLoading(false);
   }
 };
 
@@ -2490,34 +2434,53 @@ const renderStaffEscalationPage = () => {
     </div>
   ))}
 
-  {message.bookingStatus === "awaiting_confirmation" &&
-    message.actionId && (
+  {/* Booking confirmation button */}
+  {message.bookingStatus === "awaiting_confirmation" && (
+    <div className="ai-action-buttons">
       <button
         type="button"
         className="book-button"
-        onClick={() => handleConfirmAIBooking(message.actionId)}
-        disabled={chatLoading}
-        style={{ marginTop: "12px" }}
+        onClick={() => handleConfirmAIAction(message)}
+        disabled={confirmingActionId !== null}
       >
-        {chatLoading ? "Processing..." : "Confirm Booking"}
+        {confirmingActionId === message.actionId
+          ? "Confirming..."
+          : "Confirm Booking"}
       </button>
-    )}
-
-{message.reschedulingStatus === "awaiting_confirmation" &&
-  message.actionId && (
-    <button
-      type="button"
-      className="book-button"
-      onClick={() =>
-        handleConfirmAIAction(message.actionId, "rescheduling")
-      }
-      disabled={chatLoading}
-      style={{ marginTop: "12px" }}
-    >
-      {chatLoading ? "Processing..." : "Confirm Rescheduling"}
-    </button>
+    </div>
   )}
 
+  {/* Cancellation confirmation button */}
+  {message.cancellationStatus === "awaiting_confirmation" && (
+    <div className="ai-action-buttons">
+      <button
+        type="button"
+        className="cancel-button"
+        onClick={() => handleConfirmAIAction(message)}
+        disabled={confirmingActionId !== null}
+      >
+        {confirmingActionId === message.actionId
+          ? "Confirming..."
+          : "Confirm Cancellation"}
+      </button>
+    </div>
+  )}
+
+  {/* Rescheduling confirmation button */}
+  {message.reschedulingStatus === "awaiting_confirmation" && (
+    <div className="ai-action-buttons">
+      <button
+        type="button"
+        className="book-button"
+        onClick={() => handleConfirmAIAction(message)}
+        disabled={confirmingActionId !== null}
+      >
+        {confirmingActionId === message.actionId
+          ? "Confirming..."
+          : "Confirm Rescheduling"}
+      </button>
+    </div>
+  )}
 </div>
 
               {message.sender === "user" && (
@@ -2527,88 +2490,8 @@ const renderStaffEscalationPage = () => {
               )}
             </div>
           ))}
-          {chatLoading && (
-  <div className="chat-message ai-message">
-    <div className="message-avatar">
-      <Bot size={19} />
-    </div>
-
-    <div className="message-bubble">
-      Thinking...
-    </div>
-  </div>
-)}
         </div>
-        {/* Patient Identification Form */}
-{requiresPatientIdentification && (
-  <div className="booking-panel">
-    <h3>Patient Identification</h3>
 
-    <p>
-      Please verify your registered patient details before
-      using AI appointment booking.
-    </p>
-
-    <form onSubmit={handleIdentifyPatient}>
-      <div className="form-group">
-        <label htmlFor="ai-patient-id">
-          Patient ID
-        </label>
-
-        <input
-          type="number"
-          id="ai-patient-id"
-          min="1"
-          value={identificationForm.patient_id}
-          onChange={(event) =>
-            setIdentificationForm((previous) => ({
-              ...previous,
-              patient_id: event.target.value
-            }))
-          }
-          placeholder="Enter your patient ID"
-          required
-        />
-      </div>
-
-      <div className="form-group">
-        <label htmlFor="ai-patient-email">
-          Registered Email
-        </label>
-
-        <input
-          type="email"
-          id="ai-patient-email"
-          value={identificationForm.email}
-          onChange={(event) =>
-            setIdentificationForm((previous) => ({
-              ...previous,
-              email: event.target.value
-            }))
-          }
-          placeholder="Enter your registered email"
-          required
-        />
-      </div>
-
-      {identificationError && (
-        <div className="appointment-alert error-alert">
-          {identificationError}
-        </div>
-      )}
-
-      <button
-        type="submit"
-        className="book-button"
-        disabled={identificationLoading}
-      >
-        {identificationLoading
-          ? "Verifying..."
-          : "Verify Patient"}
-      </button>
-    </form>
-  </div>
-)}
         <div className="chat-suggestions">
           <p>Try asking:</p>
 
@@ -2647,22 +2530,19 @@ const renderStaffEscalationPage = () => {
           onSubmit={handleSendMessage}
         >
           <input
-            type="text"
-            placeholder="Type your message here..."
-            value={chatInput}
-            onChange={(event) => setChatInput(event.target.value)}
-          />
+  type="text"
+  placeholder="Type your message here..."
+  value={chatInput}
+  onChange={(event) => setChatInput(event.target.value)}
+  disabled={chatLoading}
+/>
 
           <button
-            type="submit"
-            disabled={!chatInput.trim() || chatLoading}
-            aria-label="Send message"
-          >
-            {chatLoading ? (
-              <span>...</span>
-            ) : (
-              <Send size={19} />
-            )}
+  type="submit"
+  disabled={!chatInput.trim() || chatLoading}
+  aria-label="Send message"
+>
+            <Send size={19} />
           </button>
         </form>
 
@@ -2793,7 +2673,10 @@ const renderStaffEscalationPage = () => {
       </div>
     </>
   );
-
+  
+if (!currentUser) {
+  return <Login onLogin={handleLogin} />;
+}
   return (
     <div className="app-container">
 
@@ -2852,10 +2735,13 @@ const renderStaffEscalationPage = () => {
             <h3>{activePage}</h3>
             <p>Welcome to HealthAssist AI</p>
           </div>
-
+          
           <div className="profile">
             <UserRound size={22} />
-            <span>Admin</span>
+            <span>{currentUser.role}</span>
+            <button onClick={handleLogout}>
+              Logout
+            </button>
           </div>
         </header>
 

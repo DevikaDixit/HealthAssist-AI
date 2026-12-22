@@ -2,7 +2,7 @@
 from datetime import datetime, date, time, timedelta
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -17,7 +17,20 @@ from schemas import (
     AIChatRequest,
     AIConfirmBookingRequest,
     AIIdentifyPatientRequest,
-    AIConfirmActionRequest
+    AIConfirmActionRequest,
+    PatientRegisterRequest,
+    LoginRequest,
+    TokenResponse,
+    UserResponse
+)
+
+from auth import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    get_current_user,
+    get_current_patient,
+    require_admin
 )
 
 import models
@@ -51,6 +64,151 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ==========================================
+# AUTHENTICATION APIs
+# ==========================================
+
+
+@app.post(
+    "/auth/register",
+    response_model=TokenResponse,
+    status_code=status.HTTP_201_CREATED
+)
+def register_patient(
+    request: PatientRegisterRequest,
+    db: Session = Depends(get_db)
+):
+    """
+    Register a new patient and create their login account.
+
+    Public registration always creates the patient role.
+    Existing patient profiles cannot be claimed through
+    public registration.
+    """
+
+    email = str(request.email).lower()
+
+    # Check whether a login account already exists
+    existing_user = db.query(models.User).filter(
+        models.User.email == email
+    ).first()
+
+    if existing_user:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists."
+        )
+
+    # Do not allow public registration to claim an existing profile
+    existing_patient = db.query(models.Patient).filter(
+        models.Patient.email.ilike(email)
+    ).first()
+
+    if existing_patient:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A patient profile with this email already exists. "
+                "Please contact the administrator to activate access."
+            )
+        )
+
+    try:
+        # Create patient profile
+        patient = models.Patient(
+            name=request.name,
+            email=email,
+            phone=request.phone
+        )
+
+        db.add(patient)
+        db.flush()
+
+        # Create login account linked to patient
+        user = models.User(
+            email=email,
+            hashed_password=hash_password(request.password),
+            role="patient",
+            patient_id=patient.id,
+            is_active=True
+        )
+
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        # Generate access token
+        access_token = create_access_token(user)
+
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "user_id": user.id,
+            "email": user.email,
+            "role": user.role,
+            "patient_id": user.patient_id
+        }
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+@app.post(
+    "/auth/login",
+    response_model=TokenResponse
+)
+def login(
+    request: LoginRequest,
+    db: Session = Depends(get_db)
+):
+    """Authenticate a patient or administrator."""
+
+    email = str(request.email).lower()
+
+    user = db.query(models.User).filter(
+        models.User.email == email
+    ).first()
+
+    # Use a generic error to avoid revealing whether an email exists
+    if not user or not verify_password(
+        request.password,
+        user.hashed_password
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password."
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your account is inactive."
+        )
+
+    access_token = create_access_token(user)
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user_id": user.id,
+        "email": user.email,
+        "role": user.role,
+        "patient_id": user.patient_id
+    }
+
+
+@app.get(
+    "/auth/me",
+    response_model=UserResponse
+)
+def get_my_account(
+    current_user: models.User = Depends(get_current_user)
+):
+    """Return the currently authenticated account."""
+
+    return current_user
 
 logger = logging.getLogger(__name__)
 
@@ -193,72 +351,100 @@ def database_check(db: Session = Depends(get_db)):
             detail="Database connection failed"
         )
 
-
 # =================================
 # PATIENT CRUD APIs
 # =================================
 
-# 1. Create Patient
 @app.post("/patients/", response_model=PatientResponse)
 def create_patient(
     patient: PatientCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
-    existing_patient = db.query(models.Patient).filter(
-        models.Patient.email == patient.email
-    ).first()
-
-    if existing_patient:
-        raise HTTPException(
-            status_code=400,
-            detail="Patient with this email already exists"
-        )
-
-    new_patient = models.Patient(
+    db_patient = models.Patient(
         name=patient.name,
         email=patient.email,
         phone=patient.phone
     )
 
-    db.add(new_patient)
+    db.add(db_patient)
     db.commit()
-    db.refresh(new_patient)
+    db.refresh(db_patient)
 
-    return new_patient
+    return db_patient
 
 
-# 2. Get All Patients
+
 @app.get("/patients/", response_model=list[PatientResponse])
-def get_patients(db: Session = Depends(get_db)):
-    return db.query(models.Patient).all()
+def get_patients(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    if current_user.role == "admin":
+        return db.query(models.Patient).all()
+
+    if current_user.role == "patient":
+        patient = db.query(models.Patient).filter(
+            models.Patient.id == current_user.patient_id
+        ).first()
+
+        if not patient:
+            raise HTTPException(
+                status_code=404,
+                detail="Patient profile not found."
+            )
+
+        # Patients receive only their own profile.
+        return [patient]
+
+    raise HTTPException(status_code=403, detail="Access denied.")
 
 
-# 3. Get Patient By ID
 @app.get("/patients/{patient_id}", response_model=PatientResponse)
 def get_patient(
     patient_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
+    if current_user.role == "patient":
+        if current_user.patient_id != patient_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only access your own patient profile."
+            )
+    elif current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Access denied.")
+
     patient = db.query(models.Patient).filter(
         models.Patient.id == patient_id
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found"
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
     return patient
 
 
-# 4. Update Patient
 @app.put("/patients/{patient_id}", response_model=PatientResponse)
 def update_patient(
     patient_id: int,
     patient_data: PatientUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
+    if current_user.role == "patient":
+        if current_user.patient_id != patient_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only update your own patient profile."
+            )
+
+    elif current_user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied."
+        )
+
     patient = db.query(models.Patient).filter(
         models.Patient.id == patient_id
     ).first()
@@ -266,23 +452,36 @@ def update_patient(
     if not patient:
         raise HTTPException(
             status_code=404,
-            detail="Patient not found"
+            detail="Patient not found."
         )
 
-    existing_email = db.query(models.Patient).filter(
-        models.Patient.email == patient_data.email,
-        models.Patient.id != patient_id
-    ).first()
-
-    if existing_email:
-        raise HTTPException(
-            status_code=400,
-            detail="Email already belongs to another patient"
-        )
-
+    # Patients can update their name and phone.
     patient.name = patient_data.name
-    patient.email = patient_data.email
     patient.phone = patient_data.phone
+
+    # Only administrators can change the email.
+    if current_user.role == "admin":
+        new_email = str(patient_data.email).lower()
+
+        existing_user = db.query(models.User).filter(
+            models.User.patient_id == patient_id
+        ).first()
+
+        if existing_user:
+            email_taken = db.query(models.User).filter(
+                models.User.email == new_email,
+                models.User.id != existing_user.id
+            ).first()
+
+            if email_taken:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This email is already used by another account."
+                )
+
+            existing_user.email = new_email
+
+        patient.email = new_email
 
     db.commit()
     db.refresh(patient)
@@ -290,75 +489,112 @@ def update_patient(
     return patient
 
 
-# 5. Delete Patient
 @app.delete("/patients/{patient_id}")
 def delete_patient(
     patient_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
     patient = db.query(models.Patient).filter(
         models.Patient.id == patient_id
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found"
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
     db.delete(patient)
     db.commit()
 
-    return {"message": "Patient deleted successfully"}
-
+    return {"message": "Patient deleted successfully."}
 
 # =================================
 # DOCTOR CRUD APIs
 # =================================
 
-# 1. Create Doctor
 @app.post("/doctors/", response_model=DoctorResponse)
 def create_doctor(
     doctor: DoctorCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
-    new_doctor = models.Doctor(
+    db_doctor = models.Doctor(
         name=doctor.name,
         specialization=doctor.specialization,
         available=True
     )
 
-    db.add(new_doctor)
+    db.add(db_doctor)
     db.commit()
-    db.refresh(new_doctor)
+    db.refresh(db_doctor)
 
-    return new_doctor
+    return db_doctor
 
 
-# 2. Get All Doctors
 @app.get("/doctors/", response_model=list[DoctorResponse])
-def get_doctors(db: Session = Depends(get_db)):
+def get_doctors(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
     return db.query(models.Doctor).all()
 
 
-# 3. Get Doctor By ID
 @app.get("/doctors/{doctor_id}", response_model=DoctorResponse)
 def get_doctor(
     doctor_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
     doctor = db.query(models.Doctor).filter(
         models.Doctor.id == doctor_id
     ).first()
 
     if not doctor:
-        raise HTTPException(
-            status_code=404,
-            detail="Doctor not found"
-        )
+        raise HTTPException(status_code=404, detail="Doctor not found.")
 
     return doctor
 
+
+@app.put("/doctors/{doctor_id}", response_model=DoctorResponse)
+def update_doctor(
+    doctor_id: int,
+    doctor_data: DoctorUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
+):
+    doctor = db.query(models.Doctor).filter(
+        models.Doctor.id == doctor_id
+    ).first()
+
+    if not doctor:
+        raise HTTPException(status_code=404, detail="Doctor not found.")
+
+    doctor.name = doctor_data.name
+    doctor.specialization = doctor_data.specialization
+    doctor.available = doctor_data.available
+
+    db.commit()
+    db.refresh(doctor)
+
+    return doctor
+
+
+@app.delete("/doctors/{doctor_id}")
+def delete_doctor(
+    doctor_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
+):
+    doctor = db.query(models.Doctor).filter(
+        models.Doctor.id == doctor_id
+    ).first()
+
+    if not doctor:
+        raise HTTPException(status_code=404, detail="Doctor not found.")
+
+    db.delete(doctor)
+    db.commit()
+
+    return {"message": "Doctor deleted successfully."}
 
 # =================================
 # DOCTOR AVAILABILITY CHECK API
@@ -368,9 +604,9 @@ def get_doctor(
 def check_doctor_availability(
     doctor_id: int,
     appointment_date: datetime,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
-    # Check whether doctor exists
     doctor = db.query(models.Doctor).filter(
         models.Doctor.id == doctor_id
     ).first()
@@ -381,7 +617,6 @@ def check_doctor_availability(
             detail="Doctor not found"
         )
 
-    # Check doctor's general availability
     if not doctor.available:
         return {
             "doctor_id": doctor.id,
@@ -391,11 +626,18 @@ def check_doctor_availability(
             "message": "Doctor is currently unavailable"
         }
 
-    # Check existing appointments at the requested time
-    existing_appointment = db.query(models.Appointment).filter(
+    appointment_date = normalize_appointment_datetime(
+        appointment_date
+    )
+
+    existing_appointment = db.query(
+        models.Appointment
+    ).filter(
         models.Appointment.doctor_id == doctor_id,
         models.Appointment.appointment_date == appointment_date,
-        models.Appointment.status.in_(["pending", "confirmed"])
+        models.Appointment.status.in_(
+            ACTIVE_APPOINTMENT_STATUSES
+        )
     ).first()
 
     if existing_appointment:
@@ -415,55 +657,6 @@ def check_doctor_availability(
         "message": "Doctor is available for this time slot"
     }
 
-
-# 4. Update Doctor
-@app.put("/doctors/{doctor_id}", response_model=DoctorResponse)
-def update_doctor(
-    doctor_id: int,
-    doctor_data: DoctorUpdate,
-    db: Session = Depends(get_db)
-):
-    doctor = db.query(models.Doctor).filter(
-        models.Doctor.id == doctor_id
-    ).first()
-
-    if not doctor:
-        raise HTTPException(
-            status_code=404,
-            detail="Doctor not found"
-        )
-
-    doctor.name = doctor_data.name
-    doctor.specialization = doctor_data.specialization
-    doctor.available = doctor_data.available
-
-    db.commit()
-    db.refresh(doctor)
-
-    return doctor
-
-
-# 5. Delete Doctor
-@app.delete("/doctors/{doctor_id}")
-def delete_doctor(
-    doctor_id: int,
-    db: Session = Depends(get_db)
-):
-    doctor = db.query(models.Doctor).filter(
-        models.Doctor.id == doctor_id
-    ).first()
-
-    if not doctor:
-        raise HTTPException(
-            status_code=404,
-            detail="Doctor not found"
-        )
-
-    db.delete(doctor)
-    db.commit()
-
-    return {"message": "Doctor deleted successfully"}
-
 # =================================
 # DOCTOR DAILY APPOINTMENT SLOTS API
 # =================================
@@ -472,7 +665,8 @@ def delete_doctor(
 def get_doctor_slots(
     doctor_id: int,
     appointment_day: date,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
 
     # Check doctor
@@ -577,15 +771,30 @@ def get_doctor_slots(
 # =================================
 
 # 1. Create Appointment
+
 @app.post("/appointments/", response_model=AppointmentResponse)
 def create_appointment(
     appointment: AppointmentCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
+
+    # Patients can book only for themselves.
+    if current_user.role == "patient":
+        patient_id = current_user.patient_id
+
+    elif current_user.role == "admin":
+        patient_id = appointment.patient_id
+
+    else:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied."
+        )
 
     # Check patient
     patient = db.query(models.Patient).filter(
-        models.Patient.id == appointment.patient_id
+        models.Patient.id == patient_id
     ).first()
 
     if not patient:
@@ -611,32 +820,49 @@ def create_appointment(
             detail="Doctor is currently unavailable"
         )
 
-    # Validate requested appointment slot
+    # Validate appointment date and time
     appointment_date = validate_appointment_slot(
         appointment.appointment_date
     )
 
-    # Check whether slot is already booked
-    existing_appointment = db.query(
-        models.Appointment
-    ).filter(
-        models.Appointment.doctor_id == appointment.doctor_id,
-        models.Appointment.appointment_date == appointment_date,
-        models.Appointment.status.in_(
-            ACTIVE_APPOINTMENT_STATUSES
-        )
-    ).first()
-
-    if existing_appointment:
+    # Check doctor availability, including overlapping slots
+    if not is_booking_slot_available(
+        db=db,
+        doctor_id=appointment.doctor_id,
+        appointment_datetime=appointment_date
+    ):
         raise HTTPException(
-            status_code=400,
+            status_code=409,
+            detail="This doctor already has an appointment during this time."
+        )
+
+    # Check whether this patient has another overlapping appointment
+    if not is_patient_slot_available(
+        db=db,
+        patient_id=appointment.patient_id,
+        appointment_datetime=appointment_date
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="You already have another appointment during this time."
+        )
+
+    # Check slot availability, including overlapping AI requests
+    slot_available = is_booking_slot_available(
+        db=db,
+        doctor_id=doctor.id,
+        appointment_datetime=appointment_date
+    )
+
+    if not slot_available:
+        raise HTTPException(
+            status_code=409,
             detail="This appointment slot is already booked."
         )
 
-    # Create appointment
     new_appointment = models.Appointment(
-        patient_id=appointment.patient_id,
-        doctor_id=appointment.doctor_id,
+        patient_id=patient_id,
+        doctor_id=doctor.id,
         appointment_date=appointment_date,
         status="pending"
     )
@@ -647,22 +873,39 @@ def create_appointment(
 
     return new_appointment
 
-
 # 2. Get All Appointments
+
 @app.get("/appointments/", response_model=list[AppointmentResponse])
-def get_appointments(db: Session = Depends(get_db)):
-    return db.query(models.Appointment).all()
+def get_appointments(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    query = db.query(models.Appointment)
+
+    if current_user.role == "patient":
+        query = query.filter(
+            models.Appointment.patient_id == current_user.patient_id
+        )
+    elif current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    return query.order_by(
+        models.Appointment.appointment_date.desc()
+    ).all()
 
 
 # 3. Get Appointment By ID
+
 @app.get(
     "/appointments/{appointment_id}",
     response_model=AppointmentResponse
 )
 def get_appointment(
     appointment_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
+
     appointment = db.query(models.Appointment).filter(
         models.Appointment.id == appointment_id
     ).first()
@@ -673,15 +916,29 @@ def get_appointment(
             detail="Appointment not found"
         )
 
-    return appointment
+    # Patients can view only their own appointments.
+    if current_user.role == "patient":
+        if appointment.patient_id != current_user.patient_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only access your own appointments."
+            )
 
+    elif current_user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied."
+        )
+
+    return appointment
 
 # 4. Update Appointment
 @app.put("/appointments/{appointment_id}", response_model=AppointmentResponse)
 def update_appointment(
     appointment_id: int,
     appointment: AppointmentUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
     # Check whether appointment exists
     existing_appointment = db.query(
@@ -732,21 +989,30 @@ def update_appointment(
     # Check whether another active appointment
     # already occupies this slot.
     # Exclude the appointment currently being rescheduled.
-    conflicting_appointment = db.query(
-        models.Appointment
-    ).filter(
-        models.Appointment.doctor_id == appointment.doctor_id,
-        models.Appointment.appointment_date == appointment_date,
-        models.Appointment.status.in_(
-            ACTIVE_APPOINTMENT_STATUSES
-        ),
-        models.Appointment.id != appointment_id
-    ).first()
-
-    if conflicting_appointment:
+    # Check doctor availability.
+# Exclude the appointment currently being rescheduled.
+    if not is_booking_slot_available(
+        db=db,
+        doctor_id=appointment.doctor_id,
+        appointment_datetime=appointment_date,
+        exclude_appointment_id=appointment_id
+    ):
         raise HTTPException(
-            status_code=400,
-            detail="This appointment slot is already booked."
+            status_code=409,
+            detail="This doctor already has an appointment during this time."
+        )
+
+    # Check patient availability.
+    # Exclude the original appointment.
+    if not is_patient_slot_available(
+        db=db,
+        patient_id=appointment.patient_id,
+        appointment_datetime=appointment_date,
+        exclude_appointment_id=appointment_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="You already have another appointment during this time."
         )
 
     # Update appointment
@@ -765,7 +1031,8 @@ def update_appointment(
 @app.delete("/appointments/{appointment_id}")
 def delete_appointment(
     appointment_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
     appointment = db.query(models.Appointment).filter(
         models.Appointment.id == appointment_id
@@ -788,24 +1055,41 @@ def delete_appointment(
 # =================================
 
 # 1. Create Staff Request
-@app.post("/staff-requests/", response_model=StaffRequestResponse)
+
+@app.post(
+    "/staff-requests/",
+    response_model=StaffRequestResponse
+)
 def create_staff_request(
     request: StaffRequestCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
-    if request.patient_id is not None:
+    if current_user.role == "patient":
+        patient_id = current_user.patient_id
+
+    elif current_user.role == "admin":
+        patient_id = request.patient_id
+
+    else:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied."
+        )
+
+    if patient_id is not None:
         patient = db.query(models.Patient).filter(
-            models.Patient.id == request.patient_id
+            models.Patient.id == patient_id
         ).first()
 
         if not patient:
             raise HTTPException(
                 status_code=404,
-                detail="Patient not found"
+                detail="Patient not found."
             )
 
     new_request = models.StaffRequest(
-        patient_id=request.patient_id,
+        patient_id=patient_id,
         query=request.query,
         status="pending"
     )
@@ -818,34 +1102,61 @@ def create_staff_request(
 
 
 # 2. Get All Staff Requests
-@app.get(
-    "/staff-requests/",
-    response_model=list[StaffRequestResponse]
-)
-def get_staff_requests(db: Session = Depends(get_db)):
-    return db.query(models.StaffRequest).all()
+
+@app.get("/staff-requests/", response_model=list[StaffRequestResponse])
+def get_staff_requests(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    query = db.query(models.StaffRequest)
+
+    if current_user.role == "patient":
+        query = query.filter(
+            models.StaffRequest.patient_id == current_user.patient_id
+        )
+    elif current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    return query.order_by(
+        models.StaffRequest.created_at.desc()
+    ).all()
 
 
 # 3. Get Staff Request By ID
+
 @app.get(
     "/staff-requests/{request_id}",
     response_model=StaffRequestResponse
 )
 def get_staff_request(
     request_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
-    request = db.query(models.StaffRequest).filter(
+    staff_request = db.query(models.StaffRequest).filter(
         models.StaffRequest.id == request_id
     ).first()
 
-    if not request:
+    if not staff_request:
         raise HTTPException(
             status_code=404,
-            detail="Staff request not found"
+            detail="Staff request not found."
         )
 
-    return request
+    if current_user.role == "patient":
+        if staff_request.patient_id != current_user.patient_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only view your own staff requests."
+            )
+
+    elif current_user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied."
+        )
+
+    return staff_request
 
 
 # 4. Update Staff Request
@@ -856,7 +1167,8 @@ def get_staff_request(
 def update_staff_request(
     request_id: int,
     request_data: StaffRequestUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
     request = db.query(models.StaffRequest).filter(
         models.StaffRequest.id == request_id
@@ -893,7 +1205,8 @@ def update_staff_request(
 @app.delete("/staff-requests/{request_id}")
 def delete_staff_request(
     request_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
     request = db.query(models.StaffRequest).filter(
         models.StaffRequest.id == request_id
@@ -919,7 +1232,8 @@ def delete_staff_request(
 @app.post("/services/", response_model=HealthcareServiceResponse)
 def create_healthcare_service(
     service: HealthcareServiceCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
     new_service = models.HealthcareService(
         name=service.name,
@@ -937,7 +1251,7 @@ def create_healthcare_service(
 
 # 2. Get All Healthcare Services
 @app.get("/services/", response_model=list[HealthcareServiceResponse])
-def get_healthcare_services(db: Session = Depends(get_db)):
+def get_healthcare_services(db: Session = Depends(get_db),current_user: models.User = Depends(get_current_user)):
     return db.query(models.HealthcareService).all()
 
 
@@ -945,7 +1259,8 @@ def get_healthcare_services(db: Session = Depends(get_db)):
 @app.get("/services/{service_id}", response_model=HealthcareServiceResponse)
 def get_healthcare_service(
     service_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
 ):
     service = db.query(models.HealthcareService).filter(
         models.HealthcareService.id == service_id
@@ -965,7 +1280,8 @@ def get_healthcare_service(
 def update_healthcare_service(
     service_id: int,
     service_data: HealthcareServiceUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
     service = db.query(models.HealthcareService).filter(
         models.HealthcareService.id == service_id
@@ -992,7 +1308,8 @@ def update_healthcare_service(
 @app.delete("/services/{service_id}")
 def delete_healthcare_service(
     service_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
     service = db.query(models.HealthcareService).filter(
         models.HealthcareService.id == service_id
@@ -1058,21 +1375,31 @@ def extract_requested_date(message: str):
         except ValueError:
             return None
 
-    # DD/MM/YYYY or DD-MM-YYYY
+    
+    # DD/MM/YYYY, DD-MM-YYYY,
+    # DD/MM/YY or DD-MM-YY
+
     indian_match = re.search(
-        r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b",
+        r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})\b",
         message
     )
 
     if indian_match:
         try:
+            year = int(indian_match.group(3))
+
+            if year < 100:
+                year += 2000
+
             return date(
-                int(indian_match.group(3)),
+                year,
                 int(indian_match.group(2)),
                 int(indian_match.group(1))
             )
+
         except ValueError:
             return None
+
 
     # Written dates
     date_formats = [
@@ -1135,42 +1462,85 @@ def normalize_doctor_name(value: str):
     return " ".join(value.split())
 
 
+
 def find_matching_doctors(message: str, doctors: list):
     """
-    Find doctors using their names or specializations.
+    Match doctors using full names, unique first names,
+    unique last names, or specializations.
     """
 
     normalized_message = normalize_doctor_name(message)
 
-    matched_doctors = []
+    # 1. First try matching complete registered names.
+    exact_matches = []
 
-    # First try exact doctor-name matching.
     for doctor in doctors:
+        doctor_name = normalize_doctor_name(doctor.name)
 
-        doctor_name = normalize_doctor_name(
-            doctor.name
+        if (
+            doctor_name
+            and re.search(
+                rf"\b{re.escape(doctor_name)}\b",
+                normalized_message
+            )
+        ):
+            exact_matches.append(doctor)
+
+    if exact_matches:
+        return exact_matches
+
+    # 2. Try matching a unique first or last name.
+    name_matches = []
+
+    for doctor in doctors:
+        doctor_name = normalize_doctor_name(doctor.name)
+        name_parts = doctor_name.split()
+
+        if len(name_parts) < 2:
+            continue
+
+        first_name = name_parts[0]
+        last_name = name_parts[-1]
+
+        first_matches = re.search(
+            rf"\b{re.escape(first_name)}\b",
+            normalized_message
         )
 
-        if doctor_name and doctor_name in normalized_message:
-            matched_doctors.append(doctor)
+        last_matches = re.search(
+            rf"\b{re.escape(last_name)}\b",
+            normalized_message
+        )
 
-    if matched_doctors:
-        return matched_doctors
+        if first_matches or last_matches:
+            name_matches.append(doctor)
 
-    # If no doctor name matches, try specialization.
+    # Only accept a first/last name if it identifies
+    # exactly one registered doctor.
+    if len(name_matches) == 1:
+        return name_matches
+
+    if len(name_matches) > 1:
+        return []
+
+    # 3. Try matching specialization.
+    specialization_matches = []
+
     for doctor in doctors:
-
         specialization = normalize_doctor_name(
             doctor.specialization
         )
 
         if (
             specialization
-            and specialization in normalized_message
+            and re.search(
+                rf"\b{re.escape(specialization)}\b",
+                normalized_message
+            )
         ):
-            matched_doctors.append(doctor)
+            specialization_matches.append(doctor)
 
-    return matched_doctors
+    return specialization_matches
 
 
 # =================================
@@ -1528,7 +1898,8 @@ def is_booking_slot_available(
         minutes=SLOT_DURATION_MINUTES
     )
 
-    # =================================
+
+  # =================================
     # 1. CHECK EXISTING APPOINTMENTS
     # =================================
 
@@ -1649,6 +2020,126 @@ def is_booking_slot_available(
 
     return True
 
+
+def is_patient_slot_available(
+    db: Session,
+    patient_id: int,
+    appointment_datetime: datetime,
+    exclude_appointment_id=None,
+    exclude_action_id=None
+):
+    """
+    Prevent a patient from having overlapping appointments,
+    even when the appointments are with different doctors.
+
+    Also checks pending AI booking and rescheduling actions.
+    """
+
+    requested_start = normalize_appointment_datetime(
+        appointment_datetime
+    )
+
+    requested_end = requested_start + timedelta(
+        minutes=SLOT_DURATION_MINUTES
+    )
+
+    # 1. Check existing active appointments for this patient.
+    query = db.query(models.Appointment).filter(
+        models.Appointment.patient_id == patient_id,
+        models.Appointment.status.in_(
+            ACTIVE_APPOINTMENT_STATUSES
+        ),
+        models.Appointment.appointment_date < requested_end,
+        models.Appointment.appointment_date
+        > requested_start - timedelta(
+            minutes=SLOT_DURATION_MINUTES
+        )
+    )
+
+    # Ignore the original appointment during rescheduling.
+    if exclude_appointment_id is not None:
+        query = query.filter(
+            models.Appointment.id != exclude_appointment_id
+        )
+
+    existing_appointments = query.all()
+
+    for existing in existing_appointments:
+        existing_start = normalize_appointment_datetime(
+            existing.appointment_date
+        )
+
+        existing_end = existing_start + timedelta(
+            minutes=SLOT_DURATION_MINUTES
+        )
+
+        if (
+            existing_start < requested_end
+            and existing_end > requested_start
+        ):
+            return False
+
+    # 2. Check pending AI booking/rescheduling actions.
+    now = datetime.now(HOSPITAL_TIMEZONE)
+
+    pending_actions = db.query(
+        models.PendingAIAction
+    ).filter(
+        models.PendingAIAction.patient_id == patient_id,
+        models.PendingAIAction.action_type.in_([
+            "booking",
+            "rescheduling"
+        ]),
+        models.PendingAIAction.status == "pending"
+    ).all()
+
+    for action in pending_actions:
+
+        if (
+            exclude_action_id is not None
+            and action.id == exclude_action_id
+        ):
+            continue
+
+        expiry = action.expires_at
+
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(
+                tzinfo=HOSPITAL_TIMEZONE
+            )
+
+        if expiry <= now:
+            continue
+
+        action_data = action.action_data or {}
+
+        stored_datetime = (
+            action_data.get("appointment_datetime")
+            if action.action_type == "booking"
+            else action_data.get("new_appointment_datetime")
+        )
+
+        if not stored_datetime:
+            continue
+
+        try:
+            existing_start = normalize_appointment_datetime(
+                datetime.fromisoformat(stored_datetime)
+            )
+        except (ValueError, TypeError):
+            continue
+
+        existing_end = existing_start + timedelta(
+            minutes=SLOT_DURATION_MINUTES
+        )
+
+        if (
+            existing_start < requested_end
+            and existing_end > requested_start
+        ):
+            return False
+
+    return True
 
 # =================================
 # AI APPOINTMENT BOOKING HELPERS
@@ -1792,7 +2283,8 @@ def get_patient_upcoming_appointments(
 @app.post("/ai/chat")
 async def ai_chat(
     request: AIChatRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_patient)
 ):
 
     try:
@@ -1807,37 +2299,40 @@ async def ai_chat(
 
         session_id = request.session_id
 
-        # =================================
-        # 1. CHECK EXISTING BOOKING SESSION
-        # =================================
-
         chat_session = None
         collecting_action = None
         collecting_cancellation = None
         collecting_rescheduling = None
 
         if session_id:
-
             chat_session = get_active_chat_session(
                 db,
                 session_id
             )
 
-            if chat_session:
-
-                collecting_action = get_collecting_booking(
-                    db,
-                    session_id
+            # A session must belong to the logged-in patient.
+            if chat_session and chat_session.patient_id != current_user.patient_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="This chat session does not belong to your account."
                 )
 
-                collecting_cancellation = get_collecting_cancellation(
-                    db,
-                    session_id
-                )
-                collecting_rescheduling = get_collecting_rescheduling(
-    db,
-    session_id
-)
+        if chat_session:
+            collecting_action = get_collecting_booking(
+                db,
+                session_id
+            )
+
+            collecting_cancellation = get_collecting_cancellation(
+                db,
+                session_id
+            )
+
+            collecting_rescheduling = get_collecting_rescheduling(
+                db,
+                session_id
+            )
+
                 
         # =================================
         # AI APPOINTMENT RESCHEDULING
@@ -2917,7 +3412,8 @@ async def ai_chat(
 @app.post("/ai/confirm-booking")
 def confirm_ai_booking(
     request: AIConfirmBookingRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_patient)
 ):
 
     # =================================
@@ -2928,14 +3424,18 @@ def confirm_ai_booking(
         db,
         request.session_id
     )
-
+    
     if not chat_session:
 
         raise HTTPException(
             status_code=401,
             detail="Your chat session has expired. Please identify yourself again."
         )
-
+    if chat_session.patient_id != current_user.patient_id:
+        raise HTTPException(
+            status_code=403,
+            detail="This chat session does not belong to your account."
+        )
     # =================================
     # 2. FIND THE PENDING BOOKING
     # =================================
@@ -3047,7 +3547,25 @@ def confirm_ai_booking(
                 "available. Please start a new booking."
             )
         )
+    # Check patient's other appointments
+    patient_slot_available = is_patient_slot_available(
+        db=db,
+        patient_id=chat_session.patient_id,
+        appointment_datetime=appointment_datetime,
+        exclude_action_id=action.id
+    )
 
+    if not patient_slot_available:
+        action.status = "cancelled"
+        db.commit()
+
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "You already have another appointment "
+                "during this time. Please select another slot."
+            )
+        )
     # =================================
     # 6. CREATE APPOINTMENT
     # =================================
@@ -3112,7 +3630,8 @@ def confirm_ai_booking(
 @app.post("/ai/confirm-action")
 def confirm_ai_action(
     request: AIConfirmActionRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_patient)
 ):
 
     # =================================
@@ -3129,7 +3648,11 @@ def confirm_ai_action(
             status_code=401,
             detail="Your chat session has expired. Please identify yourself again."
         )
-
+    if chat_session.patient_id != current_user.patient_id:
+        raise HTTPException(
+            status_code=403,
+            detail="This chat session does not belong to your account."
+        )
     # =================================
     # 2. FIND PENDING ACTION
     # =================================
@@ -3402,34 +3925,33 @@ def confirm_ai_action(
     )
 
 
-
 @app.post("/ai/identify-patient")
 def identify_ai_patient(
     request: AIIdentifyPatientRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_patient)
 ):
-    # Find patient using both patient ID and registered email
+    # Get patient identity from the verified login token.
     patient = db.query(models.Patient).filter(
-        models.Patient.id == request.patient_id,
-        models.Patient.email == str(request.email).strip().lower()
+        models.Patient.id == current_user.patient_id
     ).first()
 
     if not patient:
         raise HTTPException(
             status_code=404,
-            detail="Patient ID and registered email do not match."
+            detail="Patient profile not found."
         )
 
-    # Check whether this chat session already belongs to another patient
+    # A session ID cannot be transferred between patients.
     existing_session = db.query(models.AIChatSession).filter(
         models.AIChatSession.session_id == request.session_id
     ).first()
 
     if existing_session:
-        if existing_session.patient_id != patient.id:
+        if existing_session.patient_id != current_user.patient_id:
             raise HTTPException(
                 status_code=403,
-                detail="This chat session is already associated with another patient."
+                detail="This chat session belongs to another account."
             )
 
         existing_session.expires_at = (
@@ -3440,16 +3962,17 @@ def identify_ai_patient(
 
         return {
             "success": True,
-            "message": "Patient already identified for this chat session.",
+            "message": "Chat session is ready.",
             "patient_id": patient.id,
             "patient_name": patient.name
         }
 
-    # Register a new chat session
     new_session = models.AIChatSession(
         session_id=request.session_id,
-        patient_id=patient.id,
-        expires_at=datetime.now(HOSPITAL_TIMEZONE) + timedelta(hours=24)
+        patient_id=current_user.patient_id,
+        expires_at=(
+            datetime.now(HOSPITAL_TIMEZONE) + timedelta(hours=24)
+        )
     )
 
     db.add(new_session)
@@ -3457,7 +3980,7 @@ def identify_ai_patient(
 
     return {
         "success": True,
-        "message": "Patient identified successfully.",
+        "message": "Chat session created successfully.",
         "patient_id": patient.id,
         "patient_name": patient.name
     }

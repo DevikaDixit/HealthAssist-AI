@@ -111,6 +111,7 @@ def get_groq_model():
 # EXTRACT APPOINTMENT BOOKING DETAILS
 # =================================
 
+
 async def extract_booking_details(
     message: str,
     current_date: str
@@ -122,38 +123,93 @@ async def extract_booking_details(
     if len(message) > 4000:
         raise ValueError("Message is too long.")
 
+    # ---------------------------------
+    # 1. EXTRACT EXPLICIT DATE FIRST
+    # ---------------------------------
+
+    user_date = None
+    date_was_provided = False
+
+    # ISO format: YYYY-MM-DD
+    iso_match = re.search(
+        r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)",
+        message
+    )
+
+    # Indian format: DD-MM-YY, DD-MM-YYYY,
+    # DD/MM/YY, DD/MM/YYYY, DD.MM.YYYY
+    dmy_match = re.search(
+        r"(?<!\d)(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})(?!\d)",
+        message
+    )
+
+    if iso_match:
+        date_was_provided = True
+
+        try:
+            user_date = date(
+                int(iso_match.group(1)),
+                int(iso_match.group(2)),
+                int(iso_match.group(3))
+            ).isoformat()
+
+        except ValueError:
+            user_date = None
+
+    elif dmy_match:
+        date_was_provided = True
+
+        try:
+            day = int(dmy_match.group(1))
+            month = int(dmy_match.group(2))
+            year = int(dmy_match.group(3))
+
+            # Interpret two-digit years as 2000-2099.
+            if year < 100:
+                year += 2000
+
+            user_date = date(
+                year,
+                month,
+                day
+            ).isoformat()
+
+        except ValueError:
+            user_date = None
+
+    # ---------------------------------
+    # 2. EXTRACT DOCTOR AND TIME USING GROQ
+    # ---------------------------------
+
     llm = get_groq_model()
 
     extraction_prompt = """
 You are an information extraction assistant for a
 healthcare appointment booking system.
 
-Extract these three fields from the user's message:
+Extract these three fields:
 
 1. doctor_name
 2. appointment_date
 3. appointment_time
 
-IMPORTANT RULES:
+RULES:
 
-- Extract only information explicitly provided by the user.
-- Do not invent or guess a doctor name.
-- Do not invent a date or time.
-- If a field is missing, return null for that field.
-- Resolve relative dates such as today, tomorrow and
-  day after tomorrow using the supplied current date.
-- Convert dates into YYYY-MM-DD format.
-- Convert times into 24-hour HH:MM format.
-- For example, 9 AM becomes 09:00.
-- For example, 2:30 PM becomes 14:30.
-- If the user says only "morning" or "evening", the exact
-  appointment time is missing. Return null.
-- Do not treat a doctor's general availability as a
-  confirmed appointment slot.
-- Return ONLY one valid JSON object.
-- Do not include Markdown or explanations.
+- Extract only information explicitly provided.
+- Never invent a doctor name, date or time.
+- Missing information must be null.
+- Resolve relative dates using the supplied current date.
+- Return dates in YYYY-MM-DD format.
+- Return times in 24-hour HH:MM format.
+- 4 PM means 16:00.
+- 9 AM means 09:00.
+- If only morning or evening is mentioned, return null
+  for appointment_time.
+- If a date is written in DD-MM-YY or DD-MM-YYYY
+  format, interpret it as day-month-year.
+- Return ONLY valid JSON.
 
-Required JSON structure:
+Required structure:
 
 {
     "doctor_name": null,
@@ -184,7 +240,6 @@ User message: {}
 
     content = str(content).strip()
 
-    # Remove Markdown code fences if the model adds them.
     content = re.sub(
         r"^```(?:json)?\s*|\s*```$",
         "",
@@ -192,8 +247,11 @@ User message: {}
         flags=re.IGNORECASE
     ).strip()
 
-    # Extract the JSON object.
-    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    json_match = re.search(
+        r"\{.*\}",
+        content,
+        re.DOTALL
+    )
 
     if not json_match:
         raise ValueError(
@@ -202,6 +260,7 @@ User message: {}
 
     try:
         extracted = json.loads(json_match.group(0))
+
     except json.JSONDecodeError:
         raise ValueError(
             "Could not understand the appointment details."
@@ -211,27 +270,44 @@ User message: {}
     appointment_date = extracted.get("appointment_date")
     appointment_time = extracted.get("appointment_time")
 
-    # Validate extracted values before returning them.
-    if doctor_name is not None:
-        if not isinstance(doctor_name, str):
-            doctor_name = None
-        else:
-            doctor_name = doctor_name.strip() or None
+    # ---------------------------------
+    # 3. VALIDATE DOCTOR NAME
+    # ---------------------------------
 
-    if appointment_date is not None:
+    if doctor_name is not None:
+        if isinstance(doctor_name, str):
+            doctor_name = doctor_name.strip() or None
+        else:
+            doctor_name = None
+
+    # ---------------------------------
+    # 4. USE OUR EXPLICIT DATE IF PROVIDED
+    # ---------------------------------
+
+    if date_was_provided:
+        appointment_date = user_date
+
+    elif appointment_date is not None:
         try:
             appointment_date = date.fromisoformat(
                 str(appointment_date)
             ).isoformat()
+
         except (ValueError, TypeError):
             appointment_date = None
+
+    # ---------------------------------
+    # 5. VALIDATE APPOINTMENT TIME
+    # ---------------------------------
 
     if appointment_time is not None:
         try:
             parsed_time = time.fromisoformat(
                 str(appointment_time)
             )
+
             appointment_time = parsed_time.strftime("%H:%M")
+
         except (ValueError, TypeError):
             appointment_time = None
 

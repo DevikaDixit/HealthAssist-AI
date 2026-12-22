@@ -112,3 +112,32 @@ class AIChatSession(Base):
     )
 
     expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    email = Column(String(150), unique=True, nullable=False, index=True)
+
+    # Store the hashed password, never the original password
+    hashed_password = Column(String(255), nullable=False)
+
+    # Public registration will always create patient accounts
+    role = Column(String(20), nullable=False, default="patient")
+
+    # Connect the login account to its patient profile
+    patient_id = Column(
+        Integer,
+        ForeignKey("patients.id"),
+        unique=True,
+        nullable=True
+    )
+
+    is_active = Column(Boolean, default=True, nullable=False)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
