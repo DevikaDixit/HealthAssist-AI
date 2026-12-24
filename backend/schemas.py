@@ -162,10 +162,10 @@ class AIConfirmActionRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=100)
     action_id: int = Field(gt=0)
 
+   
 class AIIdentifyPatientRequest(BaseModel):
-    session_id: str = Field(min_length=1, max_length=100)
-    patient_id: int = Field(gt=0)
-    email: EmailStr
+    session_id: str = Field(..., min_length=1, max_length=100)
+
 
 # ==============================
 # AUTHENTICATION SCHEMAS

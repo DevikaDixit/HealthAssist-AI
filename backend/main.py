@@ -10,7 +10,7 @@ from sqlalchemy import text
 from schemas import (
     PatientCreate, PatientUpdate, PatientResponse,
     DoctorCreate, DoctorUpdate, DoctorResponse,
-    AppointmentCreate, AppointmentUpdate, AppointmentResponse,
+    AppointmentCreate, AppointmentResponse,
     StaffRequestCreate, StaffRequestUpdate, StaffRequestResponse,
     HealthcareServiceCreate, HealthcareServiceUpdate,
     HealthcareServiceResponse,
@@ -39,11 +39,14 @@ import logging
 import re
 
 from pydantic import BaseModel, Field
+class AppointmentStatusUpdate(BaseModel):
+    status: str
 from services.ai_service import (
     generate_ai_response,
     extract_booking_details
 )
 from services.agent_service import generate_agent_response
+from services.rag_service import generate_rag_response
 
 # Create database tables
 models.Base.metadata.create_all(bind=engine)
@@ -211,6 +214,15 @@ def get_my_account(
     return current_user
 
 logger = logging.getLogger(__name__)
+
+
+# Appointment update request used by the API.
+# patient_id is optional because patient accounts must derive it from JWT.
+class AppointmentUpdateRequest(BaseModel):
+    patient_id: int | None = None
+    doctor_id: int
+    appointment_date: datetime
+    status: str | None = None
 
 
 # =================================
@@ -399,6 +411,20 @@ def get_patients(
 
     raise HTTPException(status_code=403, detail="Access denied.")
 
+# =================================
+# TOTAL PATIENT COUNT
+# =================================
+
+@app.get("/patients/count")
+def get_total_patient_count(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    total = db.query(models.Patient).count()
+
+    return {
+        "total_patients": total
+    }
 
 @app.get("/patients/{patient_id}", response_model=PatientResponse)
 def get_patient(
@@ -824,41 +850,37 @@ def create_appointment(
     appointment_date = validate_appointment_slot(
         appointment.appointment_date
     )
-
+    
     # Check doctor availability, including overlapping slots
     if not is_booking_slot_available(
         db=db,
-        doctor_id=appointment.doctor_id,
-        appointment_datetime=appointment_date
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail="This doctor already has an appointment during this time."
-        )
-
-    # Check whether this patient has another overlapping appointment
-    if not is_patient_slot_available(
-        db=db,
-        patient_id=appointment.patient_id,
-        appointment_datetime=appointment_date
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail="You already have another appointment during this time."
-        )
-
-    # Check slot availability, including overlapping AI requests
-    slot_available = is_booking_slot_available(
-        db=db,
         doctor_id=doctor.id,
         appointment_datetime=appointment_date
-    )
-
-    if not slot_available:
+    ):
         raise HTTPException(
             status_code=409,
-            detail="This appointment slot is already booked."
+            detail=(
+                "This doctor already has an appointment "
+                "during this time."
+            )
         )
+
+    # Check whether THIS patient has another overlapping appointment.
+    # patient_id comes from the JWT for patients.
+    # For admins, it comes from the selected patient.
+    if not is_patient_slot_available(
+        db=db,
+        patient_id=patient_id,
+        appointment_datetime=appointment_date
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This patient already has another appointment "
+                "during this time."
+            )
+        )
+
 
     new_appointment = models.Appointment(
         patient_id=patient_id,
@@ -931,16 +953,66 @@ def get_appointment(
         )
 
     return appointment
+# Admin: Update appointment status only
 
-# 4. Update Appointment
-@app.put("/appointments/{appointment_id}", response_model=AppointmentResponse)
-def update_appointment(
+@app.patch("/appointments/{appointment_id}/status")
+def update_appointment_status(
     appointment_id: int,
-    appointment: AppointmentUpdate,
+    request: AppointmentStatusUpdate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
-    # Check whether appointment exists
+    # Only admin can change appointment status
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Only admin can update appointment status."
+        )
+
+    allowed_statuses = [
+        "pending",
+        "confirmed",
+        "completed",
+        "cancelled"
+    ]
+
+    new_status = request.status.strip().lower()
+
+    if new_status not in allowed_statuses:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid appointment status."
+        )
+
+    appointment = db.query(models.Appointment).filter(
+        models.Appointment.id == appointment_id
+    ).first()
+
+    if not appointment:
+        raise HTTPException(
+            status_code=404,
+            detail="Appointment not found."
+        )
+
+    appointment.status = new_status
+
+    db.commit()
+    db.refresh(appointment)
+
+    return {
+        "message": "Appointment status updated successfully.",
+        "appointment": appointment
+    }
+# 4. Update Appointment
+
+@app.put("/appointments/{appointment_id}", response_model=AppointmentResponse)
+def update_appointment(
+    appointment_id: int,
+    appointment: AppointmentUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    # 1. Find existing appointment
     existing_appointment = db.query(
         models.Appointment
     ).filter(
@@ -950,21 +1022,53 @@ def update_appointment(
     if not existing_appointment:
         raise HTTPException(
             status_code=404,
-            detail="Appointment not found"
+            detail="Appointment not found."
         )
 
-    # Check patient
+    # 2. Verify ownership and determine the patient ID
+    if current_user.role == "patient":
+
+        if existing_appointment.patient_id != current_user.patient_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only update your own appointments."
+            )
+
+        # Never accept a different patient ID from a patient request.
+        patient_id = current_user.patient_id
+
+        # Patients cannot change appointment status directly.
+        new_status = existing_appointment.status
+
+    elif current_user.role == "admin":
+
+        if appointment.patient_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Please select a patient for this appointment."
+            )
+
+        patient_id = appointment.patient_id
+        new_status = appointment.status or existing_appointment.status
+
+    else:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied."
+        )
+
+    # 3. Check patient
     patient = db.query(models.Patient).filter(
-        models.Patient.id == appointment.patient_id
+        models.Patient.id == patient_id
     ).first()
 
     if not patient:
         raise HTTPException(
             status_code=404,
-            detail="Patient not found"
+            detail="Patient not found."
         )
 
-    # Check doctor
+    # 4. Check doctor
     doctor = db.query(models.Doctor).filter(
         models.Doctor.id == appointment.doctor_id
     ).first()
@@ -972,60 +1076,60 @@ def update_appointment(
     if not doctor:
         raise HTTPException(
             status_code=404,
-            detail="Doctor not found"
+            detail="Doctor not found."
         )
 
     if not doctor.available:
         raise HTTPException(
             status_code=400,
-            detail="Doctor is currently unavailable"
+            detail="Doctor is currently unavailable."
         )
 
-    # Validate the new appointment date and time
+    # 5. Validate appointment date
     appointment_date = validate_appointment_slot(
         appointment.appointment_date
     )
 
-    # Check whether another active appointment
-    # already occupies this slot.
-    # Exclude the appointment currently being rescheduled.
-    # Check doctor availability.
-# Exclude the appointment currently being rescheduled.
+    # 6. Check doctor availability
     if not is_booking_slot_available(
         db=db,
-        doctor_id=appointment.doctor_id,
+        doctor_id=doctor.id,
         appointment_datetime=appointment_date,
         exclude_appointment_id=appointment_id
     ):
         raise HTTPException(
             status_code=409,
-            detail="This doctor already has an appointment during this time."
+            detail=(
+                "This doctor already has an appointment "
+                "during this time."
+            )
         )
 
-    # Check patient availability.
-    # Exclude the original appointment.
+    # 7. Check patient availability
     if not is_patient_slot_available(
         db=db,
-        patient_id=appointment.patient_id,
+        patient_id=patient_id,
         appointment_datetime=appointment_date,
         exclude_appointment_id=appointment_id
     ):
         raise HTTPException(
             status_code=409,
-            detail="You already have another appointment during this time."
+            detail=(
+                "This patient already has another appointment "
+                "during this time."
+            )
         )
 
-    # Update appointment
-    existing_appointment.patient_id = appointment.patient_id
-    existing_appointment.doctor_id = appointment.doctor_id
+    # 8. Update appointment
+    existing_appointment.patient_id = patient_id
+    existing_appointment.doctor_id = doctor.id
     existing_appointment.appointment_date = appointment_date
-    existing_appointment.status = appointment.status
+    existing_appointment.status = new_status
 
     db.commit()
     db.refresh(existing_appointment)
 
     return existing_appointment
-
 
 # 5. Delete Appointment
 @app.delete("/appointments/{appointment_id}")
@@ -1044,11 +1148,45 @@ def delete_appointment(
             detail="Appointment not found"
         )
 
-    db.delete(appointment)
+    # =================================
+    # AUTHORIZATION / OWNERSHIP CHECK
+    # =================================
+
+    if current_user.role == "patient":
+
+        if appointment.patient_id != current_user.patient_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only cancel your own appointments."
+            )
+
+    elif current_user.role != "admin":
+
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied."
+        )
+
+    # =================================
+# CANCEL APPOINTMENT
+# =================================
+
+    if appointment.status not in ACTIVE_APPOINTMENT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail="This appointment is no longer active."
+        )
+
+    appointment.status = "cancelled"
+
     db.commit()
+    db.refresh(appointment)
 
-    return {"message": "Appointment deleted successfully"}
-
+    return {
+        "message": "Appointment cancelled successfully.",
+        "appointment_id": appointment.id,
+        "status": appointment.status
+    }
 
 # =================================
 # STAFF REQUEST CRUD APIs
@@ -2283,8 +2421,8 @@ def get_patient_upcoming_appointments(
 @app.post("/ai/chat")
 async def ai_chat(
     request: AIChatRequest,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_patient)
+    current_patient: models.Patient = Depends(get_current_patient),
+    db: Session = Depends(get_db)
 ):
 
     try:
@@ -2310,11 +2448,18 @@ async def ai_chat(
                 session_id
             )
 
-            # A session must belong to the logged-in patient.
-            if chat_session and chat_session.patient_id != current_user.patient_id:
+            # Verify that the AI session exists.
+            if not chat_session:
+                raise HTTPException(
+                    status_code=401,
+                    detail="AI session not found or expired. Please start a new chat."
+                )
+
+            # Verify that the session belongs to the authenticated patient.
+            if chat_session.patient_id != current_patient.id:
                 raise HTTPException(
                     status_code=403,
-                    detail="This chat session does not belong to your account."
+                    detail="You cannot access another patient's AI session."
                 )
 
         if chat_session:
@@ -2351,15 +2496,10 @@ async def ai_chat(
 
             # Patient identification is required.
             if not chat_session:
-
-                return {
-                    "reply": (
-                        "Before I can help reschedule an appointment, "
-                        "please identify yourself using your "
-                        "registered patient ID and email."
-                    ),
-                    "requires_identification": True
-                }
+                raise HTTPException(
+                    status_code=401,
+                    detail="Your secure AI session is not ready. Please refresh the page."
+                )
 
             # Retrieve upcoming active appointments.
             appointments = get_patient_upcoming_appointments(
@@ -2706,6 +2846,38 @@ async def ai_chat(
                     "rescheduling_status": "collecting",
                     "action_id": action.id
                 }
+            # Check whether the patient has another appointment
+            # at the requested new date and time.
+            patient_slot_available = is_patient_slot_available(
+                db=db,
+                patient_id=current_patient.id,
+                appointment_datetime=new_appointment_datetime,
+                exclude_action_id=action.id,
+                exclude_appointment_id=action_data["appointment_id"]
+            )
+
+            if not patient_slot_available:
+
+                action.status = "collecting"
+
+                action_data.pop(
+                    "new_appointment_datetime",
+                    None
+                )
+
+                action.action_data = action_data
+
+                db.commit()
+
+                return {
+                    "reply": (
+                        "You already have another appointment "
+                        "during that time. Please choose another "
+                        "date or time."
+                    ),
+                    "rescheduling_status": "collecting",
+                    "action_id": action.id
+                }
 
             # ---------------------------------
             # SAVE RESCHEDULING CONFIRMATION
@@ -2792,15 +2964,10 @@ async def ai_chat(
 
             # Patient identification is required.
             if not chat_session:
-
-                return {
-                    "reply": (
-                        "Before I can help cancel an appointment, "
-                        "please identify yourself using your "
-                        "registered patient ID and email."
-                    ),
-                    "requires_identification": True
-                }
+                raise HTTPException(
+                    status_code=401,
+                    detail="Your secure AI session is not ready. Please refresh the page."
+                )
 
             # Retrieve only this patient's active appointments.
             appointments = get_patient_active_appointments(
@@ -3025,15 +3192,10 @@ async def ai_chat(
 
             # Patient identification is required.
             if not chat_session:
-
-                return {
-                    "reply": (
-                        "Before I can help book an appointment, "
-                        "please identify yourself using your "
-                        "registered patient ID and email."
-                    ),
-                    "requires_identification": True
-                }
+                raise HTTPException(
+                    status_code=401,
+                    detail="Your secure AI session is not ready. Please refresh the page."
+                )
 
             # =================================
             # 3. EXTRACT BOOKING DETAILS USING GROQ
@@ -3187,6 +3349,7 @@ async def ai_chat(
             # 8. CHECK SLOT AVAILABILITY
             # =================================
 
+            # First check whether the doctor is available.
             slot_available = is_booking_slot_available(
                 db=db,
                 doctor_id=doctor.id,
@@ -3206,6 +3369,26 @@ async def ai_chat(
                     "action_id": action.id
                 }
 
+
+            # Next check whether the patient has another appointment.
+            patient_slot_available = is_patient_slot_available(
+                db=db,
+                patient_id=chat_session.patient_id,
+                appointment_datetime=appointment_datetime,
+                exclude_action_id=action.id
+            )
+
+            if not patient_slot_available:
+
+                return {
+                    "reply": (
+                        "You already have another appointment "
+                        "during that time. Please choose another "
+                        "date or time."
+                    ),
+                    "booking_status": "collecting",
+                    "action_id": action.id
+                }
             # =================================
             # 9. SAVE PENDING CONFIRMATION
             # =================================
@@ -3369,7 +3552,7 @@ async def ai_chat(
                     )
                 }]
 
-        reply = await generate_agent_response(
+        agent_result = await generate_agent_response(
             message=message,
             healthcare_services=healthcare_services,
             doctors=doctor_data,
@@ -3377,7 +3560,9 @@ async def ai_chat(
         )
 
         return {
-            "reply": reply
+            "reply": agent_result["reply"],
+            "sources": agent_result.get("sources", []),
+            "used_rag": agent_result.get("used_rag", False)
         }
 
     except HTTPException:
@@ -3412,8 +3597,8 @@ async def ai_chat(
 @app.post("/ai/confirm-booking")
 def confirm_ai_booking(
     request: AIConfirmBookingRequest,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_patient)
+    current_patient: models.Patient = Depends(get_current_patient),
+    db: Session = Depends(get_db)
 ):
 
     # =================================
@@ -3431,11 +3616,12 @@ def confirm_ai_booking(
             status_code=401,
             detail="Your chat session has expired. Please identify yourself again."
         )
-    if chat_session.patient_id != current_user.patient_id:
+    if chat_session.patient_id != current_patient.id:
         raise HTTPException(
             status_code=403,
-            detail="This chat session does not belong to your account."
+            detail="You cannot confirm another patient's booking."
         )
+    
     # =================================
     # 2. FIND THE PENDING BOOKING
     # =================================
@@ -3547,6 +3733,7 @@ def confirm_ai_booking(
                 "available. Please start a new booking."
             )
         )
+    
     # Check patient's other appointments
     patient_slot_available = is_patient_slot_available(
         db=db,
@@ -3630,8 +3817,8 @@ def confirm_ai_booking(
 @app.post("/ai/confirm-action")
 def confirm_ai_action(
     request: AIConfirmActionRequest,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_patient)
+    current_patient: models.Patient = Depends(get_current_patient),
+    db: Session = Depends(get_db)
 ):
 
     # =================================
@@ -3648,11 +3835,12 @@ def confirm_ai_action(
             status_code=401,
             detail="Your chat session has expired. Please identify yourself again."
         )
-    if chat_session.patient_id != current_user.patient_id:
+    if chat_session.patient_id != current_patient.id:
         raise HTTPException(
             status_code=403,
-            detail="This chat session does not belong to your account."
+            detail="You cannot confirm another patient's appointment action."
         )
+    
     # =================================
     # 2. FIND PENDING ACTION
     # =================================
@@ -3819,6 +4007,7 @@ def confirm_ai_action(
             }
         }
 
+
     # =================================
     # 7. HANDLE RESCHEDULING
     # =================================
@@ -3859,7 +4048,7 @@ def confirm_ai_action(
         except HTTPException:
             raise
 
-        # Recheck availability before changing the appointment.
+        # Recheck doctor availability.
         slot_available = is_booking_slot_available(
             db=db,
             doctor_id=doctor.id,
@@ -3878,6 +4067,31 @@ def confirm_ai_action(
                 detail=(
                     "Sorry, this slot is no longer available. "
                     "Please start a new rescheduling request."
+                )
+            )
+
+        # Recheck patient availability.
+        # Exclude the original appointment because it is
+        # being moved to the new date and time.
+        patient_slot_available = is_patient_slot_available(
+            db=db,
+            patient_id=chat_session.patient_id,
+            appointment_datetime=new_appointment_datetime,
+            exclude_action_id=action.id,
+            exclude_appointment_id=appointment.id
+        )
+
+        if not patient_slot_available:
+
+            action.status = "cancelled"
+            db.commit()
+
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "You already have another appointment "
+                    "during this time. Please start a new "
+                    "rescheduling request."
                 )
             )
 
@@ -3924,34 +4138,27 @@ def confirm_ai_action(
         detail="Unsupported appointment action."
     )
 
-
 @app.post("/ai/identify-patient")
 def identify_ai_patient(
     request: AIIdentifyPatientRequest,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_patient)
+    current_patient: models.Patient = Depends(get_current_patient),
+    db: Session = Depends(get_db)
 ):
-    # Get patient identity from the verified login token.
-    patient = db.query(models.Patient).filter(
-        models.Patient.id == current_user.patient_id
-    ).first()
+    # The JWT determines which patient is logged in.
+    patient_id = current_patient.id
 
-    if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient profile not found."
-        )
-
-    # A session ID cannot be transferred between patients.
-    existing_session = db.query(models.AIChatSession).filter(
+    existing_session = db.query(
+        models.AIChatSession
+    ).filter(
         models.AIChatSession.session_id == request.session_id
     ).first()
 
     if existing_session:
-        if existing_session.patient_id != current_user.patient_id:
+        # A chat session must never be reassigned to another patient.
+        if existing_session.patient_id != patient_id:
             raise HTTPException(
                 status_code=403,
-                detail="This chat session belongs to another account."
+                detail="This chat session belongs to another patient."
             )
 
         existing_session.expires_at = (
@@ -3962,14 +4169,12 @@ def identify_ai_patient(
 
         return {
             "success": True,
-            "message": "Chat session is ready.",
-            "patient_id": patient.id,
-            "patient_name": patient.name
+            "message": "Patient session is ready."
         }
 
     new_session = models.AIChatSession(
         session_id=request.session_id,
-        patient_id=current_user.patient_id,
+        patient_id=patient_id,
         expires_at=(
             datetime.now(HOSPITAL_TIMEZONE) + timedelta(hours=24)
         )
@@ -3980,7 +4185,5 @@ def identify_ai_patient(
 
     return {
         "success": True,
-        "message": "Chat session created successfully.",
-        "patient_id": patient.id,
-        "patient_name": patient.name
+        "message": "Patient session initialized successfully."
     }

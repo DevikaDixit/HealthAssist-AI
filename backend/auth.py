@@ -27,7 +27,6 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
 password_hash = PasswordHash.recommended()
-
 security = HTTPBearer()
 
 
@@ -36,7 +35,6 @@ security = HTTPBearer()
 # =====================================
 
 def hash_password(password: str) -> str:
-    """Convert a plain password into a secure hash."""
     return password_hash.hash(password)
 
 
@@ -44,11 +42,7 @@ def verify_password(
     plain_password: str,
     hashed_password: str
 ) -> bool:
-    """Verify a password against its stored hash."""
-    return password_hash.verify(
-        plain_password,
-        hashed_password
-    )
+    return password_hash.verify(plain_password, hashed_password)
 
 
 # =====================================
@@ -56,8 +50,6 @@ def verify_password(
 # =====================================
 
 def create_access_token(user: models.User) -> str:
-    """Create a JWT access token for an authenticated user."""
-
     now = datetime.now(timezone.utc)
 
     payload = {
@@ -69,13 +61,11 @@ def create_access_token(user: models.User) -> str:
         )
     }
 
-    token = jwt.encode(
+    return jwt.encode(
         payload,
         SECRET_KEY,
         algorithm=ALGORITHM
     )
-
-    return token
 
 
 # =====================================
@@ -86,8 +76,6 @@ def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ):
-    """Validate JWT and retrieve the active user from the database."""
-
     token = credentials.credentials
 
     try:
@@ -97,12 +85,7 @@ def get_current_user(
             algorithms=[ALGORITHM]
         )
 
-        user_id = payload.get("sub")
-
-        if not user_id:
-            raise InvalidTokenError("Missing user ID")
-
-        user_id = int(user_id)
+        user_id = int(payload.get("sub"))
 
     except (InvalidTokenError, ValueError, TypeError):
         raise HTTPException(
@@ -111,9 +94,11 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    user = db.query(models.User).filter(
-        models.User.id == user_id
-    ).first()
+    user = (
+        db.query(models.User)
+        .filter(models.User.id == user_id)
+        .first()
+    )
 
     if not user or not user.is_active:
         raise HTTPException(
@@ -126,14 +111,13 @@ def get_current_user(
 
 
 # =====================================
-# PATIENT AUTHORIZATION
+# GET CURRENT PATIENT PROFILE
 # =====================================
 
 def get_current_patient(
-    current_user: models.User = Depends(get_current_user)
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db)
 ):
-    """Allow access only to authenticated patient accounts."""
-
     if current_user.role != "patient":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -146,7 +130,21 @@ def get_current_patient(
             detail="No patient profile is linked to this account."
         )
 
-    return current_user
+    patient = (
+        db.query(models.Patient)
+        .filter(
+            models.Patient.id == current_user.patient_id
+        )
+        .first()
+    )
+
+    if not patient:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Linked patient profile not found."
+        )
+
+    return patient
 
 
 # =====================================
@@ -156,8 +154,6 @@ def get_current_patient(
 def require_admin(
     current_user: models.User = Depends(get_current_user)
 ):
-    """Allow access only to admin accounts."""
-
     if current_user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

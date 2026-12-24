@@ -30,3 +30,7 @@ export const deletePatient = async (id) => {
   const response = await API.delete(`/patients/${id}`);
   return response.data;
 };
+
+// Get aggregate patient count without exposing patient records.
+export const getPatientCount = async () =>
+  (await API.get("/patients/count")).data;

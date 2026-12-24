@@ -4,7 +4,7 @@ from langgraph.graph import StateGraph, START, END
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from services.ai_service import get_groq_model, SYSTEM_PROMPT
-
+from services.rag_service import generate_rag_response
 
 # =================================
 # WORKFLOW STATE
@@ -18,6 +18,8 @@ class AgentState(TypedDict, total=False):
     healthcare_services: list
     doctors: list
     doctor_slots: list
+    sources: list
+    used_rag: bool
 
 
 # =================================
@@ -74,29 +76,64 @@ async def classify_intent(state: AgentState):
     doctor_info
     patient_info
     healthcare_service
+    healthcare_knowledge
     human_escalation
     general
 
     Instructions:
 
-    - Appointment booking, cancellation, rescheduling
-      or appointment status questions: appointment.
+    - Appointment booking, cancellation, rescheduling,
+      appointment status, or appointment availability:
+      appointment.
 
-    - Doctor names, specializations, doctor availability,
-      available appointment slots or doctor schedules:
+    - Questions about registered doctors, doctor names,
+      specializations, qualifications, or doctor schedules:
       doctor_info.
 
-    - Patient records or personal patient details:
+    - Questions about patient records, medical history,
+      personal patient details, or patient information:
       patient_info.
 
-    - Hospital facilities or healthcare services:
+    - Questions about healthcare services, facilities,
+      departments, treatments, or amenities actually
+      offered by this hospital:
       healthcare_service.
 
-    - Requests to speak to staff, complaints, billing
-      problems or requests for human assistance:
+    - Questions about general health education, nutrition,
+      diet, wellness, preventive healthcare, healthy habits,
+      fitness, common health conditions, or health information
+      covered by approved healthcare documents:
+      healthcare_knowledge.
+
+    - Requests to speak to hospital staff, complaints,
+      billing problems, or requests requiring human assistance:
       human_escalation.
 
-    - Everything else: general.
+    - Unrelated general conversation, greetings, casual chat,
+      or topics outside the above categories:
+      general.
+
+    IMPORTANT CLASSIFICATION RULES:
+
+    1. Distinguish between general healthcare knowledge and
+       hospital-specific healthcare services.
+
+    2. If the user asks for health advice, explanations,
+       nutritional information, wellness tips, or preventive
+       healthcare information, classify as healthcare_knowledge.
+
+    3. If the user asks what services, facilities, or treatments
+       this particular hospital provides, classify as
+       healthcare_service.
+
+    4. If the user asks about doctors registered at this hospital,
+       classify as doctor_info.
+
+    5. Do not classify general health education as healthcare_service.
+
+    6. Return exactly ONE category name from the list above.
+
+    7. Do not provide explanations, punctuation, or additional text.
 
     Return only the category name.
     """
@@ -122,16 +159,15 @@ async def classify_intent(state: AgentState):
         "doctor_info",
         "patient_info",
         "healthcare_service",
+        "healthcare_knowledge",
         "human_escalation",
         "general",
     }
 
     intent = "general"
 
-    for category in valid_categories:
-        if detected == category:
-            intent = category
-            break
+    if detected in valid_categories:
+        intent = detected
 
     return {
         "intent": intent
@@ -153,7 +189,6 @@ async def emergency_response(state: AgentState):
             "for a response from this chatbot."
         )
     }
-
 
 # =================================
 # HUMAN ESCALATION RESPONSE
@@ -233,8 +268,8 @@ async def generate_response(state: AgentState):
     3. APPOINTMENT SLOT AVAILABILITY
 
     - If doctor_slots contains status "no_matching_doctor",
-  explain that no matching doctor was identified and
-  ask the user to check the doctor's name or specialization.
+    explain that no matching doctor was identified and
+    ask the user to check the doctor's name or specialization.
 
     - If the user asks about a specific date but no slot
     information is supplied, ask for the required date
@@ -297,6 +332,28 @@ async def generate_response(state: AgentState):
         "reply": reply
     }
 
+async def rag_response(state: AgentState):
+    """
+    Answer general healthcare education questions
+    using the approved PDF knowledge base.
+    """
+
+    question = state["message"]
+
+    result = await generate_rag_response(question)
+
+    answer = result.get(
+        "answer",
+        "I couldn't find reliable information in the approved healthcare documents."
+    )
+
+    sources = result.get("sources", [])
+
+    return {
+        "reply": answer,
+        "sources": sources,
+        "used_rag": result.get("used_rag", False)
+    }
 
 # =================================
 # WORKFLOW ROUTING
@@ -312,11 +369,15 @@ def route_after_safety(state: AgentState):
 
 def route_after_intent(state: AgentState):
 
-    if state.get("intent") == "human_escalation":
+    intent = state.get("intent", "general")
+
+    if intent == "human_escalation":
         return "human"
 
-    return "general"
+    if intent == "healthcare_knowledge":
+        return "rag_response"
 
+    return "general"
 
 # =================================
 # BUILD LANGGRAPH
@@ -329,6 +390,7 @@ workflow.add_node("classify_intent", classify_intent)
 workflow.add_node("emergency_response", emergency_response)
 workflow.add_node("human_escalation", human_escalation)
 workflow.add_node("generate_response", generate_response)
+workflow.add_node("rag_response", rag_response)
 
 workflow.add_edge(START, "safety_check")
 
@@ -346,12 +408,14 @@ workflow.add_conditional_edges(
     route_after_intent,
     {
         "human": "human_escalation",
+        "rag_response": "rag_response",
         "general": "generate_response",
     }
 )
 
 workflow.add_edge("emergency_response", END)
 workflow.add_edge("human_escalation", END)
+workflow.add_edge("rag_response", END)
 workflow.add_edge("generate_response", END)
 
 agent = workflow.compile()
@@ -375,8 +439,6 @@ async def generate_agent_response(
     if len(message) > 4000:
         raise ValueError("Message is too long.")
 
-    doctor_slots = doctor_slots or []
-
     result = await agent.ainvoke({
 
         "message": message.strip(),
@@ -385,10 +447,14 @@ async def generate_agent_response(
 
         "doctors": doctors or [],
 
-        "doctor_slots": doctor_slots
+        "doctor_slots": doctor_slots or []
 
     })
 
     print("DEBUG - LangGraph response:", result["reply"])
 
-    return result["reply"]
+    return {
+        "reply": result.get("reply", ""),
+        "sources": result.get("sources", []),
+        "used_rag": result.get("used_rag", False)
+    }	

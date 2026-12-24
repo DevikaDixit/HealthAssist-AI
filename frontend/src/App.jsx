@@ -21,7 +21,8 @@ import {
 import {
   getPatients,
   getPatientById,
-  updatePatient
+  updatePatient,
+  getPatientCount
 } from "./services/patientService";
 import {
   getDoctors,
@@ -31,7 +32,8 @@ import {
   getAppointments,
   createAppointment,
   updateAppointment,
-  deleteAppointment
+  deleteAppointment,
+  updateAppointmentStatus
 } from "./services/appointmentService";
 import {
   getStaffRequests,
@@ -43,24 +45,29 @@ import {
 } from "./services/healthcareService";
 
 import Login from "./pages/Login";
-import { getLoggedInUser, logoutUser } from "./services/authService";
+import { logoutUser } from "./services/authService";
 import api from "./services/api";
 import "./App.css";
 
 function App() {
- const [currentUser, setCurrentUser] = useState(getLoggedInUser);
+ const [currentUser, setCurrentUser] = useState(null);
+ const [authChecking, setAuthChecking] = useState(true);
+ const [authError, setAuthError] = useState("");
+ const [authRetry, setAuthRetry] = useState(0);
+ const [updatingDoctorId, setUpdatingDoctorId] = useState(null);
  // API data states
   const [patients, setPatients] = useState([]);
   const [doctors, setDoctors] = useState([]);
   const [appointments, setAppointments] = useState([]);
   const [staffRequests, setStaffRequests] = useState([]);
   const [healthcareServices, setHealthcareServices] = useState([]);
-  
+  const [totalPatients, setTotalPatients] = useState(0);
     
   const [activePage, setActivePage] = useState("Dashboard");
   const [menuOpen, setMenuOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [myProfile, setMyProfile] = useState(null);
 
 const handleLogin = (user) => {
   // Start a completely new AI session for this login
@@ -80,7 +87,9 @@ const handleLogin = (user) => {
   // Open dashboard after successful login
   setActivePage("Dashboard");
 
-  // Load the logged-in user's dashboard
+  // Login.jsx stores the JWT before calling onLogin.
+  setAuthError("");
+  setAuthChecking(false);
   setCurrentUser(user);
 };
 
@@ -214,7 +223,7 @@ const filteredHealthcareServices = healthcareServices.filter(
   const [appointmentError, setAppointmentError] = useState("");
 
   // NEW: Appointment filter state
-  const [appointmentFilter, setAppointmentFilter] = useState("All");
+  const [appointmentFilter, setAppointmentFilter] = useState("Upcoming");
   const [selectedAppointmentDoctor, setSelectedAppointmentDoctor] = useState("");
 
   const [formData, setFormData] = useState({
@@ -242,7 +251,62 @@ const [chatSessionId, setChatSessionId] = useState(
 
 const [chatSessionReady, setChatSessionReady] = useState(false);
 
+// Restore a session after refresh, but trust it only after the backend
+// validates the saved JWT through /auth/me.
+useEffect(() => {
+  let isMounted = true;
+
+  const restoreSession = async () => {
+    setAuthChecking(true);
+    setAuthError("");
+
+    const token = localStorage.getItem("access_token");
+
+    if (!token) {
+      if (isMounted) {
+        setCurrentUser(null);
+        setAuthChecking(false);
+      }
+      return;
+    }
+
+    try {
+      const response = await api.get("/auth/me");
+
+      if (isMounted) {
+        setCurrentUser(response.data);
+      }
+    } catch (error) {
+      const statusCode = error.response?.status;
+
+      if (statusCode === 401 || statusCode === 403) {
+        // Only remove the saved session when the backend rejects the token.
+        logoutUser();
+        if (isMounted) {
+          setCurrentUser(null);
+        }
+      } else if (isMounted) {
+        // Keep the token if the backend is temporarily unavailable.
+        setAuthError(
+          "We couldn't verify your session because the server is unavailable. Check that the backend is running, then try again."
+        );
+      }
+    } finally {
+      if (isMounted) {
+        setAuthChecking(false);
+      }
+    }
+  };
+
+  restoreSession();
+
+  return () => {
+    isMounted = false;
+  };
+}, [authRetry]);
+
 // Fetch dashboard data based on the logged-in user's role
+
 useEffect(() => {
   if (!currentUser) {
     return;
@@ -259,38 +323,74 @@ useEffect(() => {
           doctorData,
           appointmentData,
           staffRequestData,
-          healthcareServiceData
+          healthcareServiceData,
+          patientCountData
         ] = await Promise.all([
           getPatients(),
           getDoctors(),
           getAppointments(),
           getStaffRequests(),
-          getHealthcareServices()
+          getHealthcareServices(),
+          getPatientCount()
         ]);
 
         setPatients(patientData);
+        setSelectedPatient(null);
+setMyProfile(null);
         setDoctors(doctorData);
         setAppointments(appointmentData);
         setStaffRequests(staffRequestData);
         setHealthcareServices(healthcareServiceData);
 
-      } else if (currentUser.role === "patient") {
-        const [
-          doctorData,
-          appointmentData,
-          healthcareServiceData
-        ] = await Promise.all([
-          getDoctors(),
-          getAppointments(),
-          getHealthcareServices()
-        ]);
+        setTotalPatients(patientCountData.total_patients);
 
-        setPatients([]);
-        setDoctors(doctorData);
-        setAppointments(appointmentData);
-        setStaffRequests([]);
-        setHealthcareServices(healthcareServiceData);
-      }
+      } 
+      else if (currentUser.role === "patient") {
+  const [
+    patientData,
+    doctorData,
+    appointmentData,
+    healthcareServiceData,
+    patientCountData
+  ] = await Promise.all([
+    getPatients(),
+    getDoctors(),
+    getAppointments(),
+    getHealthcareServices(),
+    getPatientCount()
+  ]);
+  // Resolve the logged-in patient's profile without assuming that
+  // the first row returned by the API belongs to this user.
+  const ownProfile =
+    patientData.find(
+      (patient) =>
+        (currentUser.patient_id &&
+          Number(patient.id) === Number(currentUser.patient_id)) ||
+        (currentUser.patient?.id &&
+          Number(patient.id) === Number(currentUser.patient.id)) ||
+        (currentUser.email &&
+          patient.email?.toLowerCase() === currentUser.email.toLowerCase())
+    ) ||
+    (patientData.length === 1 ? patientData[0] : null);
+
+  setPatients(ownProfile ? [ownProfile] : []);
+  setMyProfile(ownProfile);
+  setSelectedPatient(ownProfile);
+
+  if (!ownProfile) {
+    console.warn(
+      "The logged-in patient's profile could not be matched to the patient account."
+    );
+  }
+
+  setDoctors(doctorData);
+  setAppointments(appointmentData);
+  setStaffRequests([]);
+  setHealthcareServices(healthcareServiceData);
+
+  // Worldwide patient count for the dashboard.
+  setTotalPatients(patientCountData.total_patients);
+}
 
     } catch (err) {
       console.error("Error fetching dashboard data:", err);
@@ -307,6 +407,7 @@ useEffect(() => {
   fetchDashboardData();
 
 }, [currentUser]);
+
 
 // Automatically initialize the logged-in patient's AI session
 useEffect(() => {
@@ -326,15 +427,20 @@ useEffect(() => {
     }
 
     try {
-      // The backend should identify the patient from the JWT.
-      // Do not send patient_id or email from the frontend.
+      // api.js attaches Authorization: Bearer <access_token>.
+      // The backend must identify the patient from this JWT and must not
+      // trust a patient_id or email supplied by the browser.
+      if (!localStorage.getItem("access_token")) {
+        throw new Error("No authentication token is available.");
+      }
+
       await api.post("/ai/identify-patient", {
         session_id: chatSessionId
       });
 
       if (isMounted) {
         setChatSessionReady(true);
-        console.log("AI patient session initialized.");
+        console.log("Authenticated AI patient session initialized.");
       }
     } catch (error) {
       console.error(
@@ -360,10 +466,21 @@ useEffect(() => {
     (request) => request.status?.toLowerCase() === "pending"
   ).length;
 
-  // NEW: Filter and sort appointments
-  
+// Filter and sort appointments
 const filteredAppointments = appointments
   .filter((appointment) => {
+    const status = (appointment.status || "").toLowerCase();
+
+    // Cancelled tab: show only cancelled appointments
+    if (appointmentFilter === "Cancelled") {
+      return status === "cancelled";
+    }
+
+    // Never show cancelled appointments in Upcoming or Previous
+    if (status === "cancelled") {
+      return false;
+    }
+
     const appointmentDate = new Date(appointment.appointment_date);
     const now = new Date();
 
@@ -393,7 +510,10 @@ const filteredAppointments = appointments
     const dateA = new Date(a.appointment_date);
     const dateB = new Date(b.appointment_date);
 
-    if (appointmentFilter === "Previous") {
+    if (
+      appointmentFilter === "Previous" ||
+      appointmentFilter === "Cancelled"
+    ) {
       return dateB - dateA;
     }
 
@@ -402,15 +522,22 @@ const filteredAppointments = appointments
 
 
   // Appointment filter counts
-  const upcomingCount = appointments.filter(
-    (appointment) =>
-      new Date(appointment.appointment_date) >= new Date()
-  ).length;
+const upcomingCount = appointments.filter(
+  (appointment) =>
+    appointment.status?.toLowerCase() !== "cancelled" &&
+    new Date(appointment.appointment_date) >= new Date()
+).length;
 
-  const previousCount = appointments.filter(
-    (appointment) =>
-      new Date(appointment.appointment_date) < new Date()
-  ).length;
+const previousCount = appointments.filter(
+  (appointment) =>
+    appointment.status?.toLowerCase() !== "cancelled" &&
+    new Date(appointment.appointment_date) < new Date()
+).length;
+
+const cancelledCount = appointments.filter(
+  (appointment) =>
+    appointment.status?.toLowerCase() === "cancelled"
+).length;
 
   const menuItems = [
   { name: "Dashboard", icon: LayoutDashboard },
@@ -610,19 +737,30 @@ const handleCheckDoctorAvailability = async (event) => {
   }
 };
 
-  // Book appointment
+  // Book an appointment.
+  // Admins choose a patient. Patients are restricted to their own profile.
   const handleBookAppointment = async (event) => {
     event.preventDefault();
 
     setAppointmentMessage("");
     setAppointmentError("");
 
-    if (
-      !formData.patient_id ||
-      !formData.doctor_id ||
-      !formData.appointment_date
-    ) {
-      setAppointmentError("Please fill in all appointment details.");
+    const isAdmin = currentUser?.role === "admin";
+    const patientId = isAdmin ? formData.patient_id : myProfile?.id;
+
+    if (!patientId || !formData.doctor_id || !formData.appointment_date) {
+      setAppointmentError(
+        !isAdmin && !myProfile
+          ? "Your patient profile could not be loaded. Please log in again or contact support."
+          : "Please fill in all appointment details."
+      );
+      return;
+    }
+
+    const selectedDate = new Date(formData.appointment_date);
+
+    if (Number.isNaN(selectedDate.getTime()) || selectedDate <= new Date()) {
+      setAppointmentError("Please select a valid future appointment date and time.");
       return;
     }
 
@@ -630,11 +768,11 @@ const handleCheckDoctorAvailability = async (event) => {
       setBookingLoading(true);
 
       const appointmentData = {
-        patient_id: Number(formData.patient_id),
+        // The backend must validate this against the JWT for patient users.
+        // Admin users may book for a selected patient.
+        patient_id: Number(patientId),
         doctor_id: Number(formData.doctor_id),
-        appointment_date: new Date(
-          formData.appointment_date
-        ).toISOString()
+        appointment_date: selectedDate.toISOString()
       };
 
       await createAppointment(appointmentData);
@@ -661,6 +799,30 @@ const handleCheckDoctorAvailability = async (event) => {
     }
   };
 
+const handleAppointmentStatusChange = async (appointmentId, newStatus) => {
+  try {
+    setAppointmentError("");
+
+    await updateAppointmentStatus(appointmentId, newStatus);
+
+    setAppointments((previousAppointments) =>
+      previousAppointments.map((appointment) =>
+        appointment.id === appointmentId
+          ? { ...appointment, status: newStatus }
+          : appointment
+      )
+    );
+
+    setAppointmentMessage("Appointment status updated successfully.");
+  } catch (error) {
+    console.error("Status update failed:", error);
+
+    setAppointmentError(
+      error.response?.data?.detail ||
+      "Unable to update appointment status."
+    );
+  }
+};
   // Cancel appointment
   const handleCancelAppointment = async (appointmentId) => {
     const confirmed = window.confirm(
@@ -690,6 +852,40 @@ const handleCheckDoctorAvailability = async (event) => {
       setCancellingId(null);
     }
   };
+
+const handleDoctorAvailabilityChange = async (doctor) => {
+  const newAvailability = !doctor.available;
+
+  try {
+    setUpdatingDoctorId(doctor.id);
+
+    await api.put(`/doctors/${doctor.id}`, {
+      name: doctor.name,
+      specialization: doctor.specialization,
+      available: newAvailability
+    });
+
+    // Update the screen after the backend saves the change
+    setDoctors((previousDoctors) =>
+      previousDoctors.map((item) =>
+        item.id === doctor.id
+          ? { ...item, available: newAvailability }
+          : item
+      )
+    );
+
+  } catch (error) {
+    console.error("Unable to update doctor availability:", error);
+
+    alert(
+      error.response?.data?.detail ||
+      "Unable to update doctor availability."
+    );
+
+  } finally {
+    setUpdatingDoctorId(null);
+  }
+};
 
   // Convert appointment date to datetime-local format
   const toDateTimeLocal = (date) => {
@@ -743,12 +939,19 @@ const handleCheckDoctorAvailability = async (event) => {
     try {
       setRescheduleLoading(true);
 
-      await updateAppointment(appointment.id, {
-        patient_id: appointment.patient_id,
+      const updateData = {
         doctor_id: appointment.doctor_id,
         appointment_date: newDate.toISOString(),
         status: appointment.status || "pending"
-      });
+      };
+
+      // Only admins send a patient_id. Patient ownership must be derived
+      // and enforced by the backend from the authenticated JWT.
+      if (currentUser?.role === "admin") {
+        updateData.patient_id = appointment.patient_id;
+      }
+
+      await updateAppointment(appointment.id, updateData);
 
       await refreshAppointments();
 
@@ -867,7 +1070,18 @@ const handleSendMessage = async (event) => {
 
   if (!message || chatLoading) return;
 
-  if (currentUser.role === "patient" && !chatSessionReady) {
+  if (!currentUser || !localStorage.getItem("access_token")) {
+    setChatMessages((previousMessages) => [
+      ...previousMessages,
+      {
+        sender: "ai",
+        text: "Your login session has expired. Please log in again."
+      }
+    ]);
+    return;
+  }
+
+  if (currentUser?.role === "patient" && !chatSessionReady) {
   setChatMessages((previousMessages) => [
     ...previousMessages,
     {
@@ -990,7 +1204,12 @@ const handleUpdatePatient = async (event) => {
 
   try {
     setPatientUpdateLoading(true);
+    const phone = patientEditForm.phone.trim();
 
+if (phone && !/^\d{10}$/.test(phone)) {
+  setPatientUpdateError("Phone number must contain exactly 10 digits.");
+  return;
+}
     const updatedData = {
       name: patientEditForm.name.trim(),
       email: patientEditForm.email.trim(),
@@ -1013,7 +1232,8 @@ const handleUpdatePatient = async (event) => {
 
     // Update the selected patient details
     setSelectedPatient(updatedPatient);
-
+    // Keep the logged-in patient's profile in sync.
+setMyProfile(updatedPatient);
     setIsEditingPatient(false);
     setPatientUpdateMessage("Patient information updated successfully!");
   } catch (err) {
@@ -1031,6 +1251,7 @@ const handleUpdatePatient = async (event) => {
   
 // Patients page
 const renderPatientsPage = () => {
+  const isAdmin = currentUser.role === "admin";
   const filteredPatients = patients.filter((patient) => {
     const search = patientSearch.toLowerCase();
 
@@ -1060,18 +1281,28 @@ const renderPatientsPage = () => {
     <div className="management-section">
       <div className="page-heading">
         <div>
-          <h2>Patient Management</h2>
-          <p>
-            Search patients, view their details and check appointment history.
-          </p>
+          <h2>
+  {isAdmin ? "Patient Management" : "My Profile"}
+</h2>
+
+<p>
+  {isAdmin
+    ? "Search patients, view their details and check appointment history."
+    : "View and update your personal information and appointment history."}
+</p>
         </div>
 
         <div className="record-count">
           <Users size={18} />
-          {loading ? "Loading..." : `${patients.length} Patients`}
+          {loading
+  ? "Loading..."
+  : isAdmin
+    ? `${patients.length} Patients`
+    : "My Profile"}
         </div>
       </div>
-
+{isAdmin && (
+  <>
       {/* Patient Search */}
       <div className="doctor-filter-panel">
         <div className="doctor-search-box">
@@ -1139,7 +1370,8 @@ const renderPatientsPage = () => {
           </div>
         )}
       </div>
-
+  </>
+)}
       {/* Selected Patient Details */}
       {patientDetailsLoading && (
         <div className="table-panel">
@@ -1222,39 +1454,57 @@ const renderPatientsPage = () => {
 
               <form onSubmit={handleUpdatePatient}>
                 <div className="form-group">
-                  <label htmlFor="edit-patient-name">Patient Name</label>
-                  <input
-                    type="text"
-                    id="edit-patient-name"
-                    name="name"
-                    value={patientEditForm.name}
-                    onChange={handlePatientEditChange}
-                    required
-                  />
-                </div>
+  <label htmlFor="edit-patient-name">Patient Name</label>
+  <input
+    type="text"
+    id="edit-patient-name"
+    name="name"
+    value={patientEditForm.name}
+    onChange={handlePatientEditChange}
+    placeholder="Enter patient name"
+    required
+  />
+</div>
 
                 <div className="form-group">
-                  <label htmlFor="edit-patient-email">Email Address</label>
-                  <input
-                    type="email"
-                    id="edit-patient-email"
-                    name="email"
-                    value={patientEditForm.email}
-                    onChange={handlePatientEditChange}
-                    required
-                  />
-                </div>
+  <label htmlFor="edit-patient-email">Email Address</label>
+  <input
+    type="email"
+    id="edit-patient-email"
+    name="email"
+    value={patientEditForm.email}
+    onChange={handlePatientEditChange}
+    required
+    disabled={!isAdmin}
+  />
+
+  {!isAdmin && (
+    <small>Email address can only be changed by an administrator.</small>
+  )}
+</div>
 
                 <div className="form-group">
-                  <label htmlFor="edit-patient-phone">Phone Number</label>
-                  <input
-                    type="tel"
-                    id="edit-patient-phone"
-                    name="phone"
-                    value={patientEditForm.phone}
-                    onChange={handlePatientEditChange}
-                  />
-                </div>
+  <label htmlFor="edit-patient-phone">Phone Number</label>
+  <input
+    type="tel"
+    id="edit-patient-phone"
+    name="phone"
+    value={patientEditForm.phone}
+    onChange={(event) => {
+      const digitsOnly = event.target.value.replace(/\D/g, "").slice(0, 10);
+
+      setPatientEditForm((previousData) => ({
+        ...previousData,
+        phone: digitsOnly
+      }));
+    }}
+    placeholder="Enter 10-digit phone number"
+    maxLength={10}
+    minLength={10}
+    pattern="[0-9]{10}"
+    title="Please enter exactly 10 digits."
+  />
+</div>
 
                 <div className="patient-edit-buttons">
                   <button
@@ -1569,13 +1819,38 @@ const renderDoctorsPage = () => (
                     <td>{doctor.specialization}</td>
 
                     <td>
-                      <span
-                        className={`status-badge ${
-                          doctor.available ? "available" : "unavailable"
-                        }`}
-                      >
-                        {doctor.available ? "Available" : "Unavailable"}
-                      </span>
+                      {currentUser?.role === "admin" ? (
+                        <div className="doctor-availability-control">
+                          <span
+                            className={`status-badge ${
+                              doctor.available ? "available" : "unavailable"
+                            }`}
+                          >
+                            {doctor.available ? "Available" : "Unavailable"}
+                          </span>
+
+                          <button
+                            type="button"
+                            className="availability-toggle-button"
+                            onClick={() => handleDoctorAvailabilityChange(doctor)}
+                            disabled={updatingDoctorId === doctor.id}
+                          >
+                            {updatingDoctorId === doctor.id
+                              ? "Updating..."
+                              : doctor.available
+                              ? "Set Unavailable"
+                              : "Set Available"}
+                          </button>
+                        </div>
+                      ) : (
+                        <span
+                          className={`status-badge ${
+                            doctor.available ? "available" : "unavailable"
+                          }`}
+                        >
+                          {doctor.available ? "Available" : "Unavailable"}
+                        </span>
+                      )}
                     </td>
 
                     <td>{doctorAppointments.length}</td>
@@ -1644,7 +1919,12 @@ const renderDoctorsPage = () => (
               setAppointmentMessage("");
               setAppointmentError("");
             }}
-            disabled={loading || patients.length === 0 || doctors.length === 0}
+            disabled={
+              loading ||
+              doctors.length === 0 ||
+              (currentUser?.role === "admin" && patients.length === 0) ||
+              (currentUser?.role === "patient" && !myProfile)
+            }
           >
             <Plus size={18} />
             {showBookingForm ? "Close Form" : "Book Appointment"}
@@ -1668,29 +1948,49 @@ const renderDoctorsPage = () => (
       {showBookingForm && (
         <div className="booking-panel">
           <h3>Book a New Appointment</h3>
-          <p>Enter the patient, doctor and appointment details.</p>
+          <p>
+            {currentUser?.role === "admin"
+              ? "Select a patient, doctor and appointment date."
+              : "Choose a doctor and appointment date. This booking will be linked to your account."}
+          </p>
 
           <form onSubmit={handleBookAppointment}>
             <div className="booking-form-grid">
-              <div className="form-group">
-                <label htmlFor="patient_id">Select Patient</label>
+              {currentUser?.role === "admin" ? (
+                <div className="form-group">
+                  <label htmlFor="patient_id">Select Patient</label>
 
-                <select
-                  id="patient_id"
-                  name="patient_id"
-                  value={formData.patient_id}
-                  onChange={handleFormChange}
-                  required
-                >
-                  <option value="">Choose a patient</option>
+                  <select
+                    id="patient_id"
+                    name="patient_id"
+                    value={formData.patient_id}
+                    onChange={handleFormChange}
+                    required
+                  >
+                    <option value="">Choose a patient</option>
 
-                  {patients.map((patient) => (
-                    <option key={patient.id} value={patient.id}>
-                      {patient.name} (ID: {patient.id})
-                    </option>
-                  ))}
-                </select>
-              </div>
+                    {patients.map((patient) => (
+                      <option key={patient.id} value={patient.id}>
+                        {patient.name} (ID: {patient.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="form-group">
+                  <label>Booking For</label>
+                  <input
+                    type="text"
+                    value={
+                      myProfile
+                        ? `${myProfile.name} (Patient ID: ${myProfile.id})`
+                        : "Loading your patient profile..."
+                    }
+                    readOnly
+                    disabled
+                  />
+                </div>
+              )}
 
               <div className="form-group">
                 <label htmlFor="doctor_id">Select Doctor</label>
@@ -1745,9 +2045,9 @@ const renderDoctorsPage = () => (
         </div>
       )}
 
-      {/* NEW: Appointment Filter Tabs */}
+      {/* Appointment Filter Tabs */}
       <div className="appointment-filter-tabs">
-        {["All", "Upcoming", "Previous"].map((filter) => (
+        {["Upcoming", "Previous", "Cancelled"].map((filter) => (
           <button
             key={filter}
             type="button"
@@ -1756,16 +2056,14 @@ const renderDoctorsPage = () => (
             }`}
             onClick={() => setAppointmentFilter(filter)}
           >
-            {filter === "All"
-              ? "All Appointments"
-              : `${filter} Appointments`}
+            {filter} Appointments
 
             <span>
-              {filter === "All"
-                ? appointments.length
-                : filter === "Upcoming"
+              {filter === "Upcoming"
                 ? upcomingCount
-                : previousCount}
+                : filter === "Previous"
+                ? previousCount
+                : cancelledCount}
             </span>
           </button>
         ))}
@@ -1783,7 +2081,7 @@ const renderDoctorsPage = () => (
                 ? "No upcoming appointments found."
                 : appointmentFilter === "Previous"
                 ? "No previous appointments found."
-                : "No appointments found. Book your first appointment!"
+                : "No cancelled appointments found."
             )
           : (
             <div className="table-wrapper">
@@ -1842,9 +2140,26 @@ const renderDoctorsPage = () => (
                         </td>
 
                         <td>
-                          <span className={`appointment-status ${statusClass}`}>
-                            {status}
-                          </span>
+                          {currentUser.role === "admin" ? (
+                            <select
+                              value={(appointment.status || "pending").toLowerCase()}
+                              onChange={(event) =>
+                                handleAppointmentStatusChange(
+                                  appointment.id,
+                                  event.target.value
+                                )
+                              }
+                            >
+                              <option value="pending">Pending</option>
+                              <option value="confirmed">Confirmed</option>
+                              <option value="completed">Completed</option>
+                              <option value="cancelled">Cancelled</option>
+                            </select>
+                          ) : (
+                            <span className={`appointment-status ${statusClass}`}>
+                              {status}
+                            </span>
+                          )}
                         </td>
 
                         <td>
@@ -1857,8 +2172,8 @@ const renderDoctorsPage = () => (
                           >
                             <Trash2 size={15} />
                             {cancellingId === appointment.id
-                              ? "Cancelling..."
-                              : "Cancel"}
+                              ? "Deleting..."
+                              : "Delete"}
                           </button>
 
                           <button
@@ -2590,7 +2905,7 @@ const renderStaffEscalationPage = () => {
             <Users />
           </div>
           <p>Total Patients</p>
-          <h2>{loading ? "..." : error ? "--" : patients.length}</h2>
+          <h2>{loading ? "..." : error ? "--" : totalPatients}</h2>
           <span>
             {loading ? "Loading..." : error || "Live data from database"}
           </span>
@@ -2602,17 +2917,6 @@ const renderStaffEscalationPage = () => {
           </div>
           <p>Total Doctors</p>
           <h2>{loading ? "..." : error ? "--" : doctors.length}</h2>
-          <span>
-            {loading ? "Loading..." : error || "Live data from database"}
-          </span>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-icon orange">
-            <Clock />
-          </div>
-          <p>Pending Requests</p>
-          <h2>{loading ? "..." : error ? "--" : pendingRequests}</h2>
           <span>
             {loading ? "Loading..." : error || "Live data from database"}
           </span>
@@ -2674,9 +2978,46 @@ const renderStaffEscalationPage = () => {
     </>
   );
   
+
+if (authChecking) {
+  return (
+    <div className="auth-loading-screen">
+      <div className="auth-loading-card">
+        <HeartPulse size={34} />
+        <h2>HealthAssist AI</h2>
+        <p>Checking your secure session...</p>
+      </div>
+    </div>
+  );
+}
+
+// A token exists, but the backend could not verify it.
+// Do not log out or send the user to login in this situation.
+if (authError) {
+  return (
+    <div className="auth-loading-screen">
+      <div className="auth-loading-card">
+        <HeartPulse size={34} />
+        <h2>HealthAssist AI</h2>
+        <p>{authError}</p>
+
+        <button
+          type="button"
+          onClick={() => setAuthRetry((previous) => previous + 1)}
+        >
+          Retry
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// No valid authenticated user: show login.
 if (!currentUser) {
   return <Login onLogin={handleLogin} />;
 }
+
+
   return (
     <div className="app-container">
 
