@@ -1,4 +1,4 @@
-
+import os
 from datetime import datetime, date, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -62,7 +62,7 @@ app = FastAPI(
 # React frontend connection
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[os.getenv("DATABASE_URL")],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
