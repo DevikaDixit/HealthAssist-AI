@@ -58,11 +58,16 @@ app = FastAPI(
     version="1.0.0"
 )
 
+corsorigin=[
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGIN","").split(',')
+    if origin.strip()
+    ]
 
 # React frontend connection
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[os.getenv("DATABASE_URL")],
+    allow_origins=corsorigin,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
